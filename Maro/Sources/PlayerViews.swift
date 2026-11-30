@@ -91,22 +91,35 @@ private struct PlayerCover: View {
     }
 }
 
-/** The white play square: #F5F5F5 with a #121212 glyph. */
-struct PlaySquare: View {
+/**
+ * The one play button, the same in every layout: a white circle with a black
+ * glyph (the play triangle nudged right so it looks centred). The glyph scales
+ * with the circle, and the tap target never drops under 44 pt.
+ *
+ * The circle is a filled shape, not `.background(Color)`: a plain colour
+ * background runs on into the safe area, which stretched the mini player's
+ * button down under the home indicator into a tall rectangle.
+ */
+struct PlayButton: View {
     let playing: Bool
-    var box: CGFloat = 40
+    var diameter: CGFloat = 44
     var enabled = true
     let action: () -> Void
 
     var body: some View {
+        let glyph = (diameter * 0.4).rounded()
         Button(action: action) {
-            Icon(playing ? .pause : .play, size: 17, color: Color(hex: 0x121212))
-                .frame(width: box, height: box)
-                .background(Omp.foreground)
+            Icon(playing ? .pause : .play, size: glyph, color: .black)
+                .offset(x: playing ? 0 : glyph * 0.07)
+                .frame(width: diameter, height: diameter)
+                .background(Circle().fill(Color.white))
+                .frame(width: max(diameter, 44), height: max(diameter, 44))
+                .contentShape(Circle())
         }
-        .buttonStyle(PressStyle(scale: 0.88))
+        .buttonStyle(PressStyle(scale: 0.92))
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
+        .accessibilityLabel(playing ? "Pause" : "Play")
     }
 }
 
@@ -117,7 +130,7 @@ private struct MiniPlayer: View {
 
     var body: some View {
         let track = state.track
-        HStack(spacing: 6) {
+        HStack(spacing: 2) {
             HStack(spacing: 10) {
                 PlayerCover(state: state, size: 44)
                 VStack(alignment: .leading, spacing: 3) {
@@ -131,12 +144,13 @@ private struct MiniPlayer: View {
             }
             .contentShape(Rectangle())
             .onTapGesture(perform: expand)
-            PlaySquare(playing: state.playing, box: 36, enabled: state.isCurrent || !state.queue.isEmpty) { vm.playPause() }
-            TButton(.next, size: 17, box: 34, enabled: state.isCurrent) { vm.next() }
-            TButton(.chevronUp, size: 18, box: 32, color: Omp.iconTint, action: expand)
+            // Same circle as the full screen, smaller; every button a 44 pt target.
+            PlayButton(playing: state.playing, diameter: 40, enabled: state.isCurrent || !state.queue.isEmpty) { vm.playPause() }
+            TButton(.next, size: 18, box: 44, enabled: state.isCurrent) { vm.next() }
+            TButton(.chevronUp, size: 18, box: 40, color: Omp.iconTint, action: expand)
         }
         .padding(.leading, 10)
-        .padding(.trailing, 8)
+        .padding(.trailing, 4)
         .padding(.vertical, 8)
     }
 }
@@ -182,7 +196,7 @@ private struct FullPlayer: View {
                     HStack(spacing: 3) {
                         OmpText(track?.title.ifBlank("Nothing playing") ?? "Nothing playing", size: 15, color: Omp.foreground, bold: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        HeartButton(liked: state.isLiked(track), size: 18, box: 24, color: Omp.iconTint, enabled: track != nil) {
+                        HeartButton(liked: state.isLiked(track), size: 18, box: 32, color: Omp.iconTint, enabled: track != nil, songTitle: track?.title ?? "") {
                             if let track { vm.likeTrack(track) }
                         }
                     }
@@ -296,8 +310,8 @@ struct TransportBar: View {
             Spacer(minLength: 0)
             TButton(.prev, size: 17, box: box, enabled: state.isCurrent) { vm.previous() }
             Spacer(minLength: 0)
-            PlaySquare(playing: state.playing, box: compact ? 36 : 40, enabled: state.isCurrent || !state.queue.isEmpty) { vm.playPause() }
-                .padding(.horizontal, compact ? 0 : 6)
+            PlayButton(playing: state.playing, diameter: compact ? 40 : 48, enabled: state.isCurrent || !state.queue.isEmpty) { vm.playPause() }
+                .padding(.horizontal, compact ? 0 : 4)
             Spacer(minLength: 0)
             TButton(.next, size: 17, box: box, enabled: state.isCurrent) { vm.next() }
             Spacer(minLength: 0)
@@ -418,7 +432,7 @@ struct JamView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                HeartButton(liked: state.isLiked(track), size: 20, box: 40, color: Omp.iconTint, enabled: track != nil) {
+                HeartButton(liked: state.isLiked(track), size: 20, box: 44, color: Omp.iconTint, enabled: track != nil, songTitle: track?.title ?? "") {
                     if let track { vm.likeTrack(track) }
                 }
             }
@@ -450,21 +464,12 @@ private struct JamDock: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                HeartButton(liked: state.isLiked(track), size: 20, box: 36, color: Omp.iconTint, enabled: track != nil) {
+                HeartButton(liked: state.isLiked(track), size: 20, box: 44, color: Omp.iconTint, enabled: track != nil, songTitle: track?.title ?? "") {
                     if let track { vm.likeTrack(track) }
                 }
-                JamSkip(glyph: .prev, enabled: state.isCurrent, label: "Previous", iconSize: 20, targetSize: 36) { vm.previous() }
-                Button { vm.playPause() } label: {
-                    Icon(state.playing ? .pause : .play, size: 18, color: .black)
-                        .offset(x: state.playing ? 0 : 1)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(Color.white))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressStyle(scale: 0.94))
-                .disabled(!(state.isCurrent || !state.queue.isEmpty))
-                .accessibilityLabel(state.playing ? "Pause" : "Play")
-                JamSkip(glyph: .next, enabled: state.isCurrent, label: "Next", iconSize: 20, targetSize: 36) { vm.next() }
+                JamSkip(glyph: .prev, enabled: state.isCurrent, label: "Previous", iconSize: 20, targetSize: 44) { vm.previous() }
+                PlayButton(playing: state.playing, diameter: 40, enabled: state.isCurrent || !state.queue.isEmpty) { vm.playPause() }
+                JamSkip(glyph: .next, enabled: state.isCurrent, label: "Next", iconSize: 20, targetSize: 44) { vm.next() }
             }
         }
         .padding(.horizontal, 10)
@@ -513,16 +518,7 @@ private struct JamControls: View {
                 Spacer(minLength: 0)
                 JamSkip(glyph: .prev, enabled: state.isCurrent, label: "Previous") { vm.previous() }
                 Spacer(minLength: 0)
-                Button { vm.playPause() } label: {
-                    Icon(state.playing ? .pause : .play, size: 22, color: .black)
-                        .offset(x: state.playing ? 0 : 1.5)
-                        .frame(width: 60, height: 60)
-                        .background(Circle().fill(Color.white))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressStyle(scale: 0.94))
-                .disabled(!(state.isCurrent || !state.queue.isEmpty))
-                .accessibilityLabel(state.playing ? "Pause" : "Play")
+                PlayButton(playing: state.playing, diameter: 60, enabled: state.isCurrent || !state.queue.isEmpty) { vm.playPause() }
                 Spacer(minLength: 0)
                 JamSkip(glyph: .next, enabled: state.isCurrent, label: "Next") { vm.next() }
                 Spacer(minLength: 0)

@@ -382,11 +382,14 @@ struct CoverArt: View {
  * small squares flying out, only when liking.
  */
 struct HeartButton: View {
+    @Environment(\.presentDialog) private var present
     let liked: Bool
     var size: CGFloat = 15
     var box: CGFloat = 34
     var color: Color = Omp.t2
     var enabled = true
+    /** Named in the "Unlike?" question; a like never asks. */
+    var songTitle = ""
     let action: () -> Void
     /** Bumped by each like: runs the pop once. */
     @State private var pops = 0
@@ -398,8 +401,14 @@ struct HeartButton: View {
 
     var body: some View {
         Button {
-            if !liked { celebrate() }
-            action()
+            if liked {
+                // An unlike asks first (a stray tap is easy on a phone); the
+                // toast after it still offers Undo.
+                present(.unlike(title: songTitle, onYes: action))
+            } else {
+                celebrate()
+                action()
+            }
         } label: {
             ZStack {
                 if burst { HeartBurst() }

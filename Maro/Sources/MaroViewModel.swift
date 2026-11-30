@@ -89,6 +89,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * stopped at its first 50.
      */
     private var likedTracks: [Track] = []
+    /** The song just unliked, while its toast offers Undo; nil otherwise. */
+    @Published private(set) var undoUnlikeTrack: Track?
+    /** Where it sat in Liked, so Undo puts it back in its place. */
+    private var undoUnlikeIndex = 0
     /**
      * Until when (uptime) songs skip Spotify: it just failed to start one
      * (a connection dying on the way from Wi-Fi to 4G, or Spotify refusing
@@ -3594,18 +3598,21 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
     }
 
-    func likeTrack(_ t: Track) {
+    func likeTrack(_ t: Track, at index: Int = 0) {
         if t.id.isEmpty { return }
         let liked = state.isLiked(t)
         var s = state
+        var unlikedAt = 0
         if liked {
             s.likedKeys = s.likedKeys.filter { !$0.hasSuffix(":" + t.id) }
             s.likedIds.subtract(t.trackIds)
+            unlikedAt = likedTracks.firstIndex { $0.sameAs(t) } ?? 0
             likedTracks.removeAll { $0.sameAs(t) }
         } else {
             if !t.source.isEmpty { s.likedKeys.insert(t.source + ":" + t.id) }
             s.likedIds.formUnion(t.trackIds)
-            likedTracks.insert(t, at: 0)       // newest on top
+            // Newest on top; an Undo puts the song back where it was.
+            likedTracks.insert(t, at: min(max(index, 0), likedTracks.count))
         }
         if s.selectedPlaylist?.source == "liked" {
             s.playlistTracks = likedTracks
@@ -3624,7 +3631,21 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             }
             log.warning("a like did not reach the account")
         }
-        showStatus(liked ? "Unliked" : "Liked", "ok")
+        showStatus(liked ? "Unliked \(t.title.ifBlank("the song"))" : "Liked", "ok")
+        if liked {
+            // Set after showStatus, which clears any older Undo.
+            undoUnlikeTrack = t
+            undoUnlikeIndex = unlikedAt
+        }
+    }
+
+    /** The toast's Undo: like the song again, back in its place in Liked. */
+    func undoUnlike() {
+        guard let t = undoUnlikeTrack else { return }
+        let index = undoUnlikeIndex
+        undoUnlikeTrack = nil
+        if !state.isLiked(t) { likeTrack(t, at: index) }
+        showStatus("Back in Liked", "ok")
     }
 
     // -- playlists ----------------------------------------------------------
@@ -5003,12 +5024,16 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     func consoleFocusSeen() { state.consoleFocus = 0 }
 
     func showStatus(_ msg: String, _ kind: String, entry: Int = 0) {
+        undoUnlikeTrack = nil
         state.statusMsg = msg
         state.statusKind = kind
         state.statusEntry = entry
     }
 
-    func clearStatus() { state.statusMsg = "" }
+    func clearStatus() {
+        undoUnlikeTrack = nil
+        state.statusMsg = ""
+    }
 
     func dismissLogin() { state.loginPrompt = nil }
 }

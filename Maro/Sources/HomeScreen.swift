@@ -62,6 +62,8 @@ enum OmpDialog: Identifiable {
     case name(title: String, placeholder: String, confirm: String, initial: String, onConfirm: (String) -> Void)
     case confirm(message: String, confirm: String, onConfirm: () -> Void)
     case password(title: String, confirm: String, onConfirm: (String) -> Void)
+    /** "Unlike this song?" with Yes and No: a stray tap on a red heart is easy. */
+    case unlike(title: String, onYes: () -> Void)
 
     var id: String {
         switch self {
@@ -70,6 +72,7 @@ enum OmpDialog: Identifiable {
         case .name(let t, _, _, _, _): return "name:" + t
         case .confirm(let m, _, _): return "confirm:" + m
         case .password(let t, _, _): return "password:" + t
+        case .unlike(let t, _): return "unlike:" + t
         }
     }
 }
@@ -175,6 +178,10 @@ struct HomeScreen: View {
                 JamView(state: vm.state.displayState(), vm: vm) {
                     withAnimation(.easeOut(duration: 0.25)) { jamOpen = false }
                 }
+                // Overlays sit outside the environment set above: the full
+                // screen's hearts need the popups too (Unlike? and its Undo).
+                .environment(\.presentDialog, { dialog = $0 })
+                .overlay(alignment: .top) { Toast(state: vm.state, vm: vm).padding(.top, 52) }
                 .transition(.opacity.combined(with: .scale(scale: 1.03)))
             }
         }
@@ -402,7 +409,7 @@ private struct TabsRow: View {
  * border and a small accent square, at the foot of the main tile. A tap or a
  * few seconds put it away.
  */
-private struct Toast: View {
+struct Toast: View {
     let state: UiState
     @ObservedObject var vm: MaroViewModel
 
@@ -423,6 +430,19 @@ private struct Toast: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    // Just unliked: one tap puts it back.
+                    if vm.undoUnlikeTrack != nil {
+                        Spacer(minLength: 0)
+                        Button { withAnimation(.easeOut(duration: 0.2)) { vm.undoUnlike() } } label: {
+                            OmpText("Undo", size: 12.5, color: Omp.soft, bold: true)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressStyle(scale: 0.92))
+                        .padding(.vertical, -11)
+                        .padding(.trailing, -10)
+                    }
                 }
                 .padding(.vertical, 11)
                 .padding(.leading, 14)
@@ -434,7 +454,8 @@ private struct Toast: View {
                 .padding(.bottom, 16)
                 .onTapGesture { vm.clearStatus() }
                 .task(id: msg) {
-                    await sleep(seconds: error ? 8 : 4)
+                    // Long enough to reach Undo.
+                    await sleep(seconds: error ? 8 : vm.undoUnlikeTrack != nil ? 6 : 4)
                     if !Task.isCancelled { withAnimation(.easeOut(duration: 0.2)) { vm.clearStatus() } }
                 }
                 .transition(.opacity.combined(with: .offset(y: 16)))
@@ -739,6 +760,21 @@ private struct DialogView: View {
                     Spacer(minLength: 0)
                     MButton("Cancel", action: dismiss)
                     MButton(confirm, kind: .danger) { onConfirm(); dismiss() }
+                }
+            }
+        case .unlike(let title, let onYes):
+            card(gap: 22) {
+                VStack(alignment: .leading, spacing: 8) {
+                    OmpText("Unlike this song?", size: 16, color: Omp.foreground, bold: true)
+                    OmpText(title.isBlank ? "It comes out of your Liked songs on every device."
+                                          : "\u{201C}\(title)\u{201D} comes out of your Liked songs on every device.",
+                            size: 13, color: Omp.t2, maxLines: 4)
+                        .lineSpacing(4)
+                }
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    MButton("No", action: dismiss)
+                    MButton("Yes, unlike", kind: .danger) { dismiss(); onYes() }
                 }
             }
         }

@@ -144,7 +144,14 @@ func trackMenu(_ track: Track, liked: Bool, vm: MaroViewModel, present: @escapin
         Item(icon: .download, label: "Save offline") { vm.saveOffline(track) },
         // A cover that is wrong, broken or blurry: thrown away and fetched again.
         Item(icon: .brush, label: "Fix artwork") { vm.fixArtwork(track) },
-        Item(icon: .heart, label: liked ? "Unlike" : "Like", tint: liked ? Omp.soft : Omp.foreground) { vm.likeTrack(track) },
+        // Unlike asks first: the menu gives way to the Yes / No question.
+        Item(icon: .heart, label: liked ? "Unlike" : "Like", closes: !liked, tint: liked ? Omp.soft : Omp.foreground) {
+            if liked {
+                present(.unlike(title: track.title, onYes: { vm.likeTrack(track) }))
+            } else {
+                vm.likeTrack(track)
+            }
+        },
         Item(icon: .bell, label: "Set as alarm") { vm.setAsAlarm(track) },
         // "Share in..." (round 2 M.3): the same list on every app.
         Item(icon: .link, label: "Share in\u{2026}", closes: false) { present(shareMenu(track, vm: vm)) },
@@ -200,7 +207,7 @@ struct SongRow: View {
         let length = track.duration > 0 ? Omp.fmtTime(track.duration) : ""
         HStack(spacing: 6) {
             CoverArt(track: track, icon: Omp.sourceGlyph(track.source), size: Omp.rowArt)
-            HeartButton(liked: liked, size: 15, box: 34) { vm.likeTrack(track) }
+            HeartButton(liked: liked, size: 15, box: 34, songTitle: track.title) { vm.likeTrack(track) }
             VStack(alignment: .leading, spacing: 3) {
                 // Round 2 K: "Title · 3:42" - the title truncates, the length never does.
                 HStack(spacing: 0) {
