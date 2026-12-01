@@ -2798,7 +2798,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         // On the Transfers list too, as the app's own: it leaves once done.
         let song = state.localTrack.flatMap { videoIdOf($0) == videoId ? $0 : nil }
         let transfer = Transfers.shared.open(song?.title ?? videoId, sub: song?.artist ?? "", queued: false, auto: true)
-        guard let file = try? await Task.detached(operation: { try await AudioSaver.saveTo(videoId, dir: dir, client: client, transfer: transfer) }).value else { return }
+        // The copy at the quality chosen, not the original (which may be ~130 kbps).
+        await AudioCache.lookup([videoId])
+        let copy = AudioCache.variant(videoId).map { $0.name.contains(".") ? $0.name : "" } ?? ""
+        guard let file = try? await Task.detached(operation: { try await AudioSaver.saveTo(videoId, dir: dir, client: client, transfer: transfer, copy: copy) }).value else { return }
         keptFiles[videoId] = file
         trimKeptSongs()
     }
@@ -2815,7 +2818,19 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
         let dir = musicDirectory(), client = client
         let row = transfer ?? Transfers.shared.open(track.title.ifBlank(videoId), sub: track.artist, queued: false)
-        guard let file = try? await Task.detached(operation: { try await AudioSaver.saveTo(videoId, dir: dir, client: client, transfer: row) }).value else {
+        // Saved at the quality chosen: the tier's copy, not the original (which may be ~130 kbps).
+        await AudioCache.lookup([videoId])
+        let variant = AudioCache.variant(videoId)
+        let copy = variant.map { $0.name.contains(".") ? $0.name : "" } ?? ""
+        if let v = variant, !v.inTier {
+            // Said out loud, never silently lower: the server is asked for the
+            // tier's copy, which replaces this one on the next play (betterThanSaved).
+            ConsoleLog.shared.warn("Quality", "Saving \(track.title) at \(v.kbps) kbps: the server has nothing at your quality yet; it is asked for and replaces this one when ready", track)
+            showStatus("Saved at \(v.kbps) kbps for now - the better copy replaces it when ready", "info")
+            send("cloud.prepare", ["priority": "warm", "quality": AudioCache.rung(),
+                                   "tracks": [["requestId": UUID().uuidString.lowercased(), "track": track.with(videoId: videoId).toJSON()]]])
+        }
+        guard let file = try? await Task.detached(operation: { try await AudioSaver.saveTo(videoId, dir: dir, client: client, transfer: row, copy: copy) }).value else {
             return false
         }
         localFiles[videoId] = file
