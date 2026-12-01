@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 import os
 
-private let slog = Logger(subsystem: "dev.marobotic.maro", category: "Stream")
+private let slog = RLogger(category: "Stream")
 
 /**
  * The start of a song, on the phone before the tap - the iPhone's version of

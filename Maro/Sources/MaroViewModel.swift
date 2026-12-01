@@ -1,9 +1,10 @@
+import AVFoundation
 import Foundation
 import os
 import SwiftUI
 import UIKit
 
-private let log = Logger(subsystem: "dev.marobotic.maro", category: "MaroPlay")
+private let log = RLogger(category: "MaroPlay")
 
 /** Consecutive can't-play songs before the queue stops instead of skipping forever. */
 private let skipStreakMax = 6
@@ -195,6 +196,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     init() {
         state.gone = UserDefaults.standard.dictionary(forKey: "goneSongs") as? [String: String] ?? [:]
         AudioCache.session = { [client] in client.session }
+        // Every log line goes to the server as it happens (RemoteLog).
+        RemoteLog.shared.session = { [client] in client.session }
+        let logDevice = deviceId()
+        RemoteLog.shared.device = { logDevice }
+        ConsoleLog.shared.info("App", "Started (Omp.phoneName) · iOS (UIDevice.current.systemVersion)")
         client.onSessionRejected = { [weak self] in Task { @MainActor in self?.sessionRejected() } }
         AudioCache.client = client
         AudioCache.tier = { [weak self] in self?.state.quality ?? "max" }
@@ -1360,7 +1366,23 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             state.localError = "Skipped \(track.title): \(why)"
             return skipCurrent()
         }
-        if track.source == "sc" && (state.online || !saved) {
+        if track.source == "sc", let file = hotFile(Self.scKey(track.id)) {
+            // The whole song is on the phone already (made hot ahead of time).
+            playRoute = "file"
+            playVideoId = ""
+            let kbps = Self.fileKbps(file, track.duration)
+            pInfo("Source: phone copy \u{2014} the SoundCloud song, loaded ahead", track, "sc", details: "file \(file.lastPathComponent)")
+            setSounding("", copy: "sc:" + track.id, kbps: kbps, inTier: nil, route: "file")
+            phone.playFile(file, tag: tag, duration: track.duration)
+        } else if track.source != "sc", let better = betterThanSaved(videoId, track) {
+            // Saved at a lower rate than the quality chosen: the server's copy
+            // at the tier plays, and replaces the saved one behind it.
+            playRoute = "stream"
+            pInfo("Source: server copy \u{2014} the copy on this phone is \(better.saved) kbps, below your quality; \(better.variant.kbps) kbps plays and replaces it",
+                  track, "jukebox", details: "video \(videoId) \u{B7} copy \(better.variant.name)")
+            upgradeSaved(videoId, copy: better.variant.name)
+            playStreamAtTier(videoId, tag: tag, duration: track.duration)
+        } else if track.source == "sc" && (state.online || !saved) {
             // A SoundCloud song plays its own SoundCloud stream (round 2 M.4):
             // a YouTube copy found by searching its title is another recording
             // as often as not. Offline, a copy saved here may stand in (its
@@ -1875,7 +1897,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             // A SoundCloud song plays its own stream: no YouTube copy to fetch or warm for it.
             if t.source == "sc" { continue }
             let videoId = videoIdOf(t)
-            if !videoId.isEmpty && localFiles[videoId] != nil { continue }
+            if !videoId.isEmpty && localFiles[videoId] != nil {
+                // Saved below the quality chosen: the server makes the tier's copy.
+                if serverCached.contains(videoId) && savedBelowTier(videoId, t) { onDroplet.append(t.with(videoId: videoId)) }
+                continue
+            }
             if !videoId.isEmpty && serverCached.contains(videoId) {
                 onDroplet.append(t.with(videoId: videoId))
                 continue
@@ -2083,16 +2109,23 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         // the map's match for its song may be another recording.
         let videoId = playVideoId
         if !videoId.isEmpty && localFiles[videoId] == nil {
-            // Keep a copy once it has played a while: in the music folder when
-            // saving offline, else in the caches folder so a replay is local.
+            // Keep a copy: in the music folder when saving offline, else in the
+            // caches folder - the whole song on the phone, so a stall can carry
+            // on from it and a replay is local.
             let offline = state.savingOffline
             saveTask = Task {
-                await sleep(seconds: 10)
+                await sleep(seconds: 2)
                 guard !Task.isCancelled && tag == playTag else { return }
                 if offline { saveLocal(track, videoId, announce: false) } else { await keepNow(videoId) }
             }
         }
         spotifyStandInBecameReady()
+        // Every song hot: the next ones (and this one) as whole files on the
+        // phone, and the next one staged behind this one.
+        let q = state.localQueue, i = state.localQueueIndex
+        let next = upcomingIndex().flatMap { q[safe: $0] }
+        makeHot([next, track, q[safe: i + 2]].compactMap { $0 })
+        stageNext()
     }
 
     func onProgress(position: Double, duration: Double, playing: Bool) {
@@ -2110,6 +2143,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             preloadedTag = playTag
             preloadNext()
         }
+        // The next song stays staged behind this one, also after the queue changed.
+        if playing && progress.duration > 1 && progress.duration - position <= 60 { stageNext() }
     }
 
     private var lastPlayhead = ""
@@ -2255,6 +2290,14 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         resumingAt = pos
         startedTag = 0
         let vid = playVideoId
+        // Made hot meanwhile: the whole song is on the phone, so it carries on from there.
+        let hotKey = track.source == "sc" && vid.isEmpty ? Self.scKey(track.id) : (vid.isEmpty ? videoIdOf(track) : vid)
+        if playRoute != "file", !hotKey.isEmpty, let file = hotFile(hotKey) {
+            ConsoleLog.shared.warn("Playback", "\(what) at \(at(pos)); carrying on from the copy already on the phone", track, source: routeSource(), details: details)
+            playRoute = "file"
+            phone.playFile(file, tag: tag, duration: track.duration, at: pos)
+            return
+        }
         let step: String
         switch playRoute {
         case "spotify": step = resumeTries == 1 ? "spotify" : "youtube-any"
@@ -2311,6 +2354,291 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             failVisibly("\(track.title) stopped - skipped it", "\(what) \u{2014} no other source for this song; skipped", track, routeSource(), details: details)
             skipCurrent()
         }
+    }
+
+    // -- every song hot ----------------------------------------------------
+
+    /** The key a SoundCloud song's whole file is kept under. */
+    static func scKey(_ id: String) -> String { "sc-" + id }
+
+    /** A whole copy of `key` (a video id or scKey) on the phone, if there is one. */
+    private func hotFile(_ key: String) -> URL? {
+        guard !key.isEmpty, let f = localFiles[key] ?? keptFiles[key], FileManager.default.fileExists(atPath: f.path) else { return nil }
+        return f
+    }
+
+    /** What a file measures: its size over the song's length. */
+    static func fileKbps(_ file: URL, _ duration: Double) -> Int {
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.doubleValue ?? 0
+        return duration > 1 ? Int(bytes * 8 / duration / 1000) : 0
+    }
+
+    /** The saved copy of `videoId` measures clearly below the quality chosen. */
+    private func savedBelowTier(_ videoId: String, _ t: Track) -> Bool {
+        guard let f = hotFile(videoId) else { return false }
+        let kbps = Self.fileKbps(f, t.duration)
+        // The floor of the tier chosen (the droplet's own windows: max 200+, normal/high 100+).
+        let floor = ["low": 0, "normal": 100, "high": 100][AudioCache.rung()] ?? 200
+        return kbps > 0 && kbps + 8 < floor
+    }
+
+    /** The server's copy at the tier, when the one saved here is clearly worse and it is reachable. */
+    private func betterThanSaved(_ videoId: String, _ t: Track) -> (saved: Int, variant: AudioCache.Variant)? {
+        guard state.online, !videoId.isEmpty, serverCached.contains(videoId), let f = hotFile(videoId),
+              let v = AudioCache.variant(videoId), v.inTier, v.name.contains(".") else { return nil }
+        let kbps = Self.fileKbps(f, t.duration)
+        return kbps > 0 && v.kbps >= kbps + 24 ? (kbps, v) : nil
+    }
+
+    private var upgrading: Set<String> = []
+
+    /** Replace the copy saved here with the server's `copy` (the tier's), in place. */
+    private func upgradeSaved(_ videoId: String, copy: String) {
+        guard !upgrading.contains(videoId), let old = hotFile(videoId) else { return }
+        upgrading.insert(videoId)
+        let dir = old.deletingLastPathComponent(), client = client
+        let isLocal = localFiles[videoId] != nil
+        Task { @MainActor in
+            defer { upgrading.remove(videoId) }
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("upgrade-" + UUID().uuidString, isDirectory: true)
+            guard let got = try? await Task.detached(operation: { try await AudioSaver.saveTo(videoId, dir: tmp, client: client, copy: copy) }).value else {
+                ConsoleLog.shared.warn("Quality", "Could not fetch the \(copy) copy of \(videoId) to replace the saved one")
+                return
+            }
+            let target = dir.appendingPathComponent(videoId + "." + got.pathExtension)
+            if old != target { try? FileManager.default.removeItem(at: old) }
+            try? FileManager.default.removeItem(at: target)
+            do { try FileManager.default.moveItem(at: got, to: target) } catch { return }
+            try? FileManager.default.removeItem(at: tmp)
+            if isLocal { localFiles[videoId] = target } else { keptFiles[videoId] = target }
+            ConsoleLog.shared.info("Quality", "Saved copy replaced with the \(copy) copy (\(Omp.fmtBytes(Int64(ArtLoader.size(of: target)))))",
+                                   details: "video \(videoId)")
+        }
+    }
+
+    private var hotQueue: [Track] = []
+    private var hotRunning = false
+    private var hotFailed: [String: Double] = [:]
+
+    /**
+     * Whole songs onto the phone ahead of time (the caches folder, trimmed by
+     * the songs-on-disk limit): a song that is already a file starts at once,
+     * moves to the next with no gap, and never stalls. One at a time, so the
+     * song playing keeps most of the connection.
+     */
+    private func makeHot(_ tracks: [Track]) {
+        guard isPhone, state.online else { return }
+        for t in tracks where !hotQueue.contains(where: { $0.id == t.id && $0.source == t.source }) {
+            hotQueue.append(t)
+        }
+        if hotQueue.count > 6 { hotQueue.removeFirst(hotQueue.count - 6) }
+        pumpHot()
+    }
+
+    private func pumpHot() {
+        guard !hotRunning, !hotQueue.isEmpty else { return }
+        hotRunning = true
+        let t = hotQueue.removeFirst()
+        Task { @MainActor in
+            await hotOne(t)
+            hotRunning = false
+            pumpHot()
+        }
+    }
+
+    private func hotOne(_ t: Track) async {
+        let now = uptime()
+        if t.source == "spotify" && Spotify.shared.hasLogin && state.playbackSource == "spotify" { return }
+        let dir = keptDirectory()
+        if t.source == "sc" {
+            let key = Self.scKey(t.id)
+            if hotFile(key) != nil || (hotFailed[key].map { now - $0 < 600 } ?? false) { return }
+            do {
+                let stream: SoundCloud.Stream
+                if let a = scAhead[t.id], a.until > Date().timeIntervalSince1970 { stream = a.stream } else { stream = try await SoundCloud.shared.resolve(t.id) }
+                let target = dir.appendingPathComponent(key + ".m4a")
+                try await Task.detached { try await SoundCloud.download(stream, to: target) }.value
+                keptFiles[key] = target
+                hotReady(t)
+            } catch {
+                hotFailed[key] = now
+                log.info("hot sc \(t.id): \(String(describing: error))")
+            }
+            return
+        }
+        let vid = videoIdOf(t)
+        if vid.isEmpty || hotFile(vid) != nil || state.gone[vid] != nil || (hotFailed[vid].map { now - $0 < 600 } ?? false) { return }
+        if serverCached.contains(vid) {
+            await AudioCache.lookup([vid])
+            let copy = AudioCache.variant(vid).map { $0.name.contains(".") ? $0.name : "" } ?? ""
+            let client = client
+            if let file = try? await Task.detached(operation: { try await AudioSaver.saveTo(vid, dir: dir, client: client, copy: copy) }).value {
+                keptFiles[vid] = file
+                trimKeptSongs()
+                hotReady(t)
+            } else {
+                hotFailed[vid] = now
+            }
+            return
+        }
+        do {
+            let stream = try await YouTubeDirect.shared.audio(vid)
+            let target = dir.appendingPathComponent(vid + ".m4a")
+            try await Task.detached { try await AudioSaver.fetchRanged(stream.url, headers: ["User-Agent": YouTubeDirect.ua], to: target) }.value
+            keptFiles[vid] = target
+            trimKeptSongs()
+            hotReady(t)
+        } catch {
+            hotFailed[vid] = now
+            log.info("hot youtube \(vid): \(String(describing: error))")
+        }
+    }
+
+    /** A song became a whole file: if it is the one staged next as a stream, stage the file instead. */
+    private func hotReady(_ t: Track) {
+        if let plan = stagePlan, plan.track.id == t.id, plan.route != "file" {
+            stagePlan = nil
+            phonePlayer?.unstage()
+            stageNext()
+        }
+    }
+
+    // -- the next song, staged behind this one --------------------------------
+
+    private struct StagePlan {
+        let index: Int
+        let track: Track
+        let route: String
+        let videoId: String
+        let copy: String
+        let kbps: Int
+        let inTier: Bool?
+        let sound: (copy: String, url: URL, hls: Bool)?
+        let how: String
+        let source: String
+        var key: String { "\(index)|\(track.source):\(track.id)" }
+    }
+
+    private var stagePlan: StagePlan?
+    private var staging = false
+    private var stageTried: [String: Double] = [:]
+
+    /**
+     * Load the next song behind the playing one (PhonePlayer.stage): AVQueuePlayer
+     * starts it the instant this one ends - no gap, no network, nothing for iOS
+     * to suspend the app over. Only songs whose way is already clear here (a
+     * file, the server's copy, YouTube's or SoundCloud's own stream); anything
+     * else (Spotify, a match to search for) goes the usual way at the end.
+     */
+    private func stageNext() {
+        guard isPhone, !jamFollow, !staging, let player = phonePlayer, player.hasMedia, !player.onSpotify,
+              startedTag == playTag else { return }
+        guard let i = upcomingIndex(), let t = state.localQueue[safe: i] else {
+            if stagePlan != nil { stagePlan = nil; player.unstage() }
+            return
+        }
+        let key = "\(i)|\(t.source):\(t.id)"
+        if player.stagedKey == key && stagePlan?.key == key { return }
+        if let last = stageTried[key], uptime() - last < 20 { return }
+        stageTried[key] = uptime()
+        if stageTried.count > 200 { stageTried.removeAll() }
+        staging = true
+        let tag = playTag
+        Task { @MainActor in
+            defer { staging = false }
+            guard let got = await stageable(t, index: i) else { return }
+            let (asset, plan) = got
+            guard tag == playTag, upcomingIndex() == i, state.localQueue[safe: i]?.id == t.id,
+                  let player = phonePlayer, !player.onSpotify else { return }
+            stagePlan = plan
+            player.stage(asset, key: plan.key, duration: t.duration)
+            log.info("staged next \(t.title) via \(plan.route)")
+        }
+    }
+
+    private func stageable(_ t: Track, index: Int) async -> (AVURLAsset, StagePlan)? {
+        if oneOffPrefer[t.id] != nil { return nil }
+        let prefer = state.playbackSource
+        if t.source == "spotify" && Spotify.shared.hasLogin { return nil }      // Spotify's own player stages it
+        if prefer == "sc" && t.source != "sc" { return nil }                    // a match to search for first
+        func plan(_ route: String, _ vid: String, _ copy: String, _ kbps: Int, _ inTier: Bool?, _ sound: (copy: String, url: URL, hls: Bool)?, _ how: String, _ source: String) -> StagePlan {
+            StagePlan(index: index, track: t, route: route, videoId: vid, copy: copy, kbps: kbps, inTier: inTier, sound: sound, how: how, source: source)
+        }
+        if t.source == "sc" {
+            if let f = hotFile(Self.scKey(t.id)) {
+                return (AVURLAsset(url: f), plan("file", "", "sc:" + t.id, Self.fileKbps(f, t.duration), nil, nil, "phone copy (loaded ahead)", "sc"))
+            }
+            guard state.online else { return nil }
+            let stream: SoundCloud.Stream
+            if let a = scAhead[t.id], a.until > Date().timeIntervalSince1970 { stream = a.stream }
+            else if let s = try? await SoundCloud.shared.resolve(t.id) { stream = s; scAhead[t.id] = (s, Date().timeIntervalSince1970 + 300) }
+            else { return nil }
+            return (AVURLAsset(url: stream.url), plan("soundcloud", "", "sc:" + t.id, stream.kbps, nil, (("sc:" + t.id), stream.url, stream.hls),
+                                                      "SoundCloud \(stream.hls ? "HLS" : "progressive") ~\(stream.kbps) kbps", "sc"))
+        }
+        let vid = videoIdOf(t)
+        if vid.isEmpty || state.gone[vid] != nil { return nil }
+        if let f = hotFile(vid), betterThanSaved(vid, t) == nil {
+            var copy = ""
+            let kbps = Self.fileKbps(f, t.duration)
+            if let v = AudioCache.variant(vid), abs(v.kbps - kbps) < 20, v.name.contains(".") { copy = v.name }
+            return (AVURLAsset(url: f), plan("file", vid, copy, kbps, kbps > 0 ? AudioCache.inTier(kbps) : nil, nil, "phone copy", "jukebox"))
+        }
+        guard state.online else { return nil }
+        if serverCached.contains(vid) {
+            await AudioCache.lookup([vid])
+            let v = AudioCache.variant(vid)
+            let copy = (v?.name.contains(".") ?? false) ? v!.name : ""
+            return (AudioCache.asset(vid), plan("stream", vid, copy, v?.kbps ?? 0, v?.inTier, nil,
+                                                "server copy" + (v.map { " \u{B7} \($0.kbps) kbps" } ?? ""), "jukebox"))
+        }
+        guard let stream = try? await YouTubeDirect.shared.audio(vid) else { return nil }
+        return (AudioCache.youtubeAsset(vid, url: stream.url),
+                plan("youtube", vid, "yt:" + vid, stream.kbps, AudioCache.inTier(stream.kbps), ("yt:" + vid, stream.url, false),
+                     "YouTube direct \u{B7} \(stream.kbps) kbps", "ytm"))
+    }
+
+    /** PhonePlayer moved to the staged song by itself: it is the queue's song now. */
+    func onStagedStarted(key: String) -> Int {
+        guard let plan = stagePlan, plan.key == key, !jamFollow,
+              state.localQueue[safe: plan.index]?.id == plan.track.id else { return 0 }
+        stagePlan = nil
+        releaseGap()
+        let s = state
+        pInfo("Ended at \(at(progress.at(uptime())))", s.localTrack)
+        plannedNext = nil
+        localDirty = true
+        persistLocalQueueSoon(s.localQueue, name: s.localQueueName)
+        var ns = state
+        ns.localQueueIndex = plan.index
+        ns.localTrack = plan.track
+        ns.localPreparing = true
+        ns.localError = ""
+        state = ns
+        playTag += 1
+        let tag = playTag
+        spotifyStandIn = nil
+        spotifyHandoffActiveTag = 0
+        spotifyHandoffTrack = nil
+        spotifyHandoffWasPlaying = false
+        tapAt = uptime()
+        watchStart(tag, plan.track)
+        saveTask?.cancel()
+        progress = Progress(position: 0, duration: plan.track.duration, playing: true, anchor: tapAt)
+        playReason = "tap"
+        lastPlaying = nil
+        resumeTag = 0
+        resumeTries = 0
+        resumingAt = -1
+        playRoute = plan.route
+        playVideoId = plan.videoId
+        sounding = plan.sound
+        pInfo("Play requested (auto-next) \u{B7} no gap: it was loaded behind the last song \u{B7} \(plan.how)", plan.track, plan.source)
+        setSounding(plan.videoId, copy: plan.copy, kbps: plan.kbps, inTier: plan.inTier, route: plan.route)
+        if plan.route == "soundcloud" { state.audioRoute = "soundcloud" }
+        if state.statsOpen && plan.sound != nil { measureSounding() }
+        warm((1...3).compactMap { s.localQueue[safe: plan.index + $0] })
+        return tag
     }
 
     // -- the next song, ahead of time ---------------------------------------
@@ -2416,8 +2744,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         if auto && !skipped && s.localRepeat == "one" {
             pInfo("Ended; repeating it (repeat one)", cur)
             releaseGap()
-            phone.seek(to: 0)
-            phone.play()
+            if phonePlayer?.hasMedia == true {
+                phone.seek(to: 0)
+                phone.play()
+            } else {
+                // The file ran out before its stated length and the queue player let it go: load it again.
+                playLocalQueue(queue, s.localQueueIndex, name: nil)
+            }
             return
         }
         if skipped {

@@ -197,10 +197,41 @@ enum AudioCache {
 
 /** Write the whole song to [dir]. Runs off the main actor; `transfer` (a Transfers row) follows its bytes. */
 enum AudioSaver {
-    static func saveTo(_ videoId: String, dir: URL, client: MaroClient, transfer: Int? = nil) async throws -> URL {
+    /**
+     * A stream straight from a service's CDN (YouTube) as one file, in 1 MB
+     * ranges: YouTube slows a single whole-file request to playing speed.
+     */
+    static func fetchRanged(_ url: URL, headers: [String: String], to target: URL) async throws {
+        let chunk: Int64 = 1 << 20
+        var out = Data()
+        var total: Int64 = -1
+        var from: Int64 = 0
+        while total < 0 || from < total {
+            try Task.checkCancellation()
+            var req = URLRequest(url: url, timeoutInterval: 30)
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            req.setValue("bytes=\(from)-\(from + chunk - 1)", forHTTPHeaderField: "Range")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 206 || http.statusCode == 200, !data.isEmpty else {
+                throw NSError(domain: "maro", code: (resp as? HTTPURLResponse)?.statusCode ?? 0,
+                              userInfo: [NSLocalizedDescriptionKey: "the stream refused a range"])
+            }
+            out.append(data)
+            if http.statusCode == 200 { break }
+            if total < 0 {
+                let range = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+                total = range.split(separator: "/").last.flatMap { Int64($0) } ?? Int64(data.count)
+            }
+            from += Int64(data.count)
+        }
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try out.write(to: target, options: .atomic)
+    }
+
+    static func saveTo(_ videoId: String, dir: URL, client: MaroClient, transfer: Int? = nil, copy: String = "") async throws -> URL {
         if let transfer { await Transfers.shared.begin(transfer) }
         do {
-            let target = try await download(videoId, dir: dir, client: client, transfer: transfer)
+            let target = try await download(videoId, dir: dir, client: client, transfer: transfer, copy: copy)
             if let transfer {
                 let size = ((try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber)?.int64Value ?? 0
                 await Transfers.shared.progress(transfer, done: size, total: size)
@@ -213,9 +244,11 @@ enum AudioSaver {
         }
     }
 
-    private static func download(_ videoId: String, dir: URL, client: MaroClient, transfer: Int?) async throws -> URL {
+    private static func download(_ videoId: String, dir: URL, client: MaroClient, transfer: Int?, copy: String) async throws -> URL {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let req = client.request(MaroClient.audioURL(videoId).absoluteString, timeout: 60)
+        // A named copy ("max.m4a") is the one at the tier chosen; "" the original.
+        let url = copy.contains(".") ? MaroClient.audioURL(videoId, copy: copy) : MaroClient.audioURL(videoId)
+        let req = client.request(url.absoluteString, timeout: 60)
         // The bytes so far, four times a second, while the row is on the list.
         let watch = TransferWatch()
         let poll = transfer.map { id in
@@ -270,6 +303,13 @@ protocol PhonePlayerEvents: AnyObject {
      * outright). The view model moves it to a fresh stream at the same second.
      */
     func onStalled(tag: Int, position: Double, stuck: Double, why: String)
+    /**
+     * The song staged behind this one (stage(_:key:duration:)) is now playing:
+     * AVQueuePlayer moved to it by itself, with no gap and no network. The view
+     * model makes it the queue's song and answers its new tag (0: not the song
+     * it expected - the player then ends the old one the usual way).
+     */
+    func onStagedStarted(key: String) -> Int
 }
 
 /**
@@ -279,7 +319,17 @@ protocol PhonePlayerEvents: AnyObject {
 @MainActor
 final class PhonePlayer {
     private weak var events: PhonePlayerEvents?
-    private let player = AVPlayer()
+    /**
+     * A queue player: the next song waits loaded behind the playing one and
+     * starts the instant it ends, inside AVFoundation - no gap, no network
+     * round trip, nothing for iOS to suspend the app in between.
+     */
+    private let player = AVQueuePlayer()
+    /** The next song, staged behind the playing one. */
+    private var staged: (item: AVPlayerItem, key: String, duration: Double)?
+    private var currentObservation: NSKeyValueObservation?
+    /** Held while a song is stalled: a suspended app could not recover it. */
+    private var stallTask: UIBackgroundTaskIdentifier = .invalid
     private var tag = 0
     private var started = false
     private var statusObservation: NSKeyValueObservation?
@@ -331,7 +381,13 @@ final class PhonePlayer {
         // and a plain setActive can fail under it, which try? hid.)
         do { try session.setCategory(.playback, mode: .default) } catch { ConsoleLog.shared.log("Audio", "category failed: \(error.localizedDescription)") }
         controlObservation = player.observe(\.timeControlStatus) { [weak self] _, _ in
-            Task { @MainActor in self?.report() }
+            Task { @MainActor in
+                self?.report()
+                self?.holdWhileStalled()
+            }
+        }
+        currentObservation = player.observe(\.currentItem) { [weak self] _, _ in
+            Task { @MainActor in self?.currentItemChanged() }
         }
         // A heartbeat so the playhead estimate never drifts far.
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -415,7 +471,8 @@ final class PhonePlayer {
     func playSpotify(_ uri: String, tag: Int, duration: Double, at ms: Int = 0, play: Bool = true) {
         watchdog?.cancel()
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        unstage()
+        player.removeAllItems()
         if let boundaryObserver { player.removeTimeObserver(boundaryObserver) }
         boundaryObserver = nil
         self.tag = tag
@@ -540,6 +597,24 @@ final class PhonePlayer {
 
     private func start(_ asset: AVURLAsset, tag: Int, duration: Double, at: Double = 0, play: Bool = true) {
         leaveSpotify()
+        // Whatever was staged was for the song before: this one starts afresh.
+        unstage()
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 10
+        // Play from the first audio that arrives (fast start); once started,
+        // a stall waits with the rate kept (see itemStatusChanged).
+        player.automaticallyWaitsToMinimizeStalling = false
+        bind(item, tag: tag, duration: duration, play: play)
+        Self.activate()
+        player.removeAllItems()
+        player.insert(item, after: nil)
+        if at > 0 { player.seek(to: CMTime(seconds: at, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) }
+        if play { player.play() } else { player.pause() }
+        watch(tag)
+    }
+
+    /** Observers, the end of the song and the stall clock for `item`, as song `tag`. */
+    private func bind(_ item: AVPlayerItem, tag: Int, duration: Double, play: Bool) {
         self.tag = tag
         started = false
         expected = duration
@@ -556,13 +631,11 @@ final class PhonePlayer {
             ) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.tag == tag else { return }
-                    self.events?.onEnded()
+                    self.songEnded()
                 }
             }
         }
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 10
-        statusObservation = item.observe(\.status) { [weak self] item, _ in
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in self?.itemStatusChanged(item, tag: tag) }
         }
         // Without waiting to minimise stalls, a stall pauses the player: it
@@ -580,6 +653,8 @@ final class PhonePlayer {
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.tag == tag else { return }
+                // A staged song follows by itself (currentItemChanged adopts it).
+                if self.staged != nil { return }
                 self.events?.onEnded()
             }
         }
@@ -593,13 +668,87 @@ final class PhonePlayer {
             MainActor.assumeIsolated {
                 guard let self, self.tag == tag, self.started, self.bufferingSince == 0 else { return }
                 self.bufferingSince = uptime()
+                ConsoleLog.shared.warn("Player", "Stalled at \(Omp.fmtTime(self.currentPosition)): the stream ran dry", self.nowTrack())
+                self.holdWhileStalled()
             }
         }
-        Self.activate()
-        player.replaceCurrentItem(with: item)
-        if at > 0 { player.seek(to: CMTime(seconds: at, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) }
-        if play { player.play() } else { player.pause() }
-        watch(tag)
+    }
+
+    // -- the next song, staged ------------------------------------------------
+
+    /**
+     * Load `asset` behind the playing song: it starts the instant this one
+     * ends. `key` names it for the view model ("index|trackId"). Not for
+     * Spotify, whose own player stages its songs.
+     */
+    func stage(_ asset: AVURLAsset, key: String, duration: Double) {
+        guard spotifyUri == nil, let current = player.currentItem else { return }
+        if staged?.key == key { return }
+        unstage()
+        let item = AVPlayerItem(asset: asset)
+        if player.canInsert(item, after: current) {
+            player.insert(item, after: current)
+            staged = (item, key, duration)
+        }
+    }
+
+    /** The key of the song staged now, nil when none. */
+    var stagedKey: String? { staged?.key }
+
+    func unstage() {
+        guard let s = staged else { return }
+        staged = nil
+        if player.items().contains(where: { $0 === s.item }) { player.remove(s.item) }
+    }
+
+    /** The playing song is over (its real length reached, or the file's end). */
+    private func songEnded() {
+        if let s = staged, player.items().contains(where: { $0 === s.item }) {
+            // The next one is loaded right behind: straight to it.
+            player.advanceToNextItem()
+            return
+        }
+        events?.onEnded()
+    }
+
+    private func currentItemChanged() {
+        guard let s = staged, player.currentItem === s.item else { return }
+        staged = nil
+        let newTag = events?.onStagedStarted(key: s.key) ?? 0
+        guard newTag > 0 else {
+            // Not the song the queue wants now: stop it; the view model plays the right one.
+            player.pause()
+            events?.onEnded()
+            return
+        }
+        bind(s.item, tag: newTag, duration: s.duration, play: true)
+        wantsToPlay = true
+        if player.timeControlStatus == .paused { player.play() }
+        watch(newTag)
+    }
+
+    /**
+     * While a started song waits for audio, the app holds a background task:
+     * with the screen locked, iOS suspends an app whose audio has stopped, and
+     * a suspended app never notices the stream is back or moves it to a fresh
+     * one - the music just stopped for good.
+     */
+    private func holdWhileStalled() {
+        let waiting = tag > 0 && spotifyUri == nil && wantsToPlay && started && !interrupted
+            && player.timeControlStatus != .playing
+        if waiting && stallTask == .invalid {
+            stallTask = UIApplication.shared.beginBackgroundTask(withName: "stalled") { [weak self] in
+                MainActor.assumeIsolated { self?.releaseStall() }
+            }
+        } else if !waiting {
+            releaseStall()
+        }
+    }
+
+    private func releaseStall() {
+        guard stallTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(stallTask)
+        stallTask = .invalid
     }
 
     // -- the stall watchdog ---------------------------------------------------
@@ -643,6 +792,10 @@ final class PhonePlayer {
         case .readyToPlay:
             if !started {
                 started = true
+                // Started: from now on a stall keeps the player "playing" and
+                // waiting (rate 1), not paused - iOS keeps a playing app
+                // running in the background; a paused one it suspends.
+                player.automaticallyWaitsToMinimizeStalling = true
                 events?.onStarted(tag: tag)
             }
             report()
@@ -739,7 +892,9 @@ final class PhonePlayer {
         if let boundaryObserver { player.removeTimeObserver(boundaryObserver) }
         boundaryObserver = nil
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        staged = nil
+        player.removeAllItems()
+        releaseStall()
     }
 }
 

@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let splog = Logger(subsystem: "dev.marobotic.maro", category: "Spotify")
+private let splog = RLogger(category: "Spotify")
 
 /**
  * Spotify on this phone: the desktop's own Spotify helper (librespot, in

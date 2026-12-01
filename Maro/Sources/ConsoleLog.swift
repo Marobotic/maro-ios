@@ -116,6 +116,8 @@ final class ConsoleLog: ObservableObject {
         lock.unlock()
         DispatchQueue.main.async { [weak self] in self?.entries = snapshot }
         append(entry)
+        RemoteLog.shared.add(level: level == .error ? "error" : level == .warning ? "warn" : "info", area: area,
+                             msg: entry.message, details: entry.details, track: entry.song)
         return entry.id
     }
 

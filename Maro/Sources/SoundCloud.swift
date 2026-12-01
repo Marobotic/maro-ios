@@ -58,12 +58,15 @@ actor SoundCloud {
 
     // -- transport --------------------------------------------------------
 
-    private func get(_ url: URL, json: Bool = true) async throws -> (Data, Int) {
+    /** The SoundCloud sign-in answered 401: every request goes as a guest until it changes. */
+    private var refusedToken = ""
+
+    private func get(_ url: URL, json: Bool = true, guest: Bool = false) async throws -> (Data, Int) {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
         if json { req.setValue("application/json", forHTTPHeaderField: "Accept") }
         var signedInHere = false
-        if !token.isEmpty, url.host?.hasSuffix("soundcloud.com") == true {
+        if !guest, !token.isEmpty, token != refusedToken, url.host?.hasSuffix("soundcloud.com") == true {
             // The site's own login, sent the way its web player sends it.
             req.setValue("OAuth " + token, forHTTPHeaderField: "Authorization")
             signedInHere = true
@@ -77,7 +80,10 @@ actor SoundCloud {
             req.setValue(nil, forHTTPHeaderField: "Authorization")
             (data, resp) = try await http.data(for: req)
             code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code != 401 { ConsoleLog.shared.log("SoundCloud", "the SoundCloud sign-in was refused; playing as a guest") }
+            if code != 401 {
+                refusedToken = token
+                ConsoleLog.shared.warn("SoundCloud", "The SoundCloud sign-in was refused (401); playing as a guest until it is renewed")
+            }
         }
         return (data, code)
     }
@@ -292,8 +298,24 @@ actor SoundCloud {
     }
 
     private func stream(of t: JSON, trackId: String) async -> Stream? {
+        let signed = !token.isEmpty && token != refusedToken
+        if let s = await stream(of: t, trackId: trackId, guest: !signed) { return s }
+        guard signed else { return nil }
+        // A lapsed sign-in makes every media call answer 401, even for tracks
+        // anyone can play: once more as a guest.
+        let s = await stream(of: t, trackId: trackId, guest: true)
+        if s != nil {
+            refusedToken = token
+            ConsoleLog.shared.warn("SoundCloud", "The SoundCloud sign-in was refused for streams; playing as a guest until it is renewed")
+        }
+        return s
+    }
+
+    private func stream(of t: JSON, trackId: String, guest: Bool) async -> Stream? {
         func rank(_ tc: JSON) -> Int {
             let f = tc.obj("format") ?? [:]
+            // "abr_sq" (audio/mpegurl): an adaptive list that answers 404 to this API.
+            if tc.str("preset").hasPrefix("abr") || f.str("mime_type").contains("mpegurl") { return 9 }
             let hls = f.str("protocol") == "hls", aac = f.str("mime_type").contains("mp4") || f.str("mime_type").contains("aac")
             if hls && aac { return 0 }
             if !hls && f.str("mime_type").contains("mpeg") { return 1 }
@@ -304,14 +326,14 @@ actor SoundCloud {
         if !auth.isEmpty { params["track_authorization"] = auth }
         // As the desktop does: signed in, a Go+ subscriber gets the whole
         // track here rather than a snip.
-        if !token.isEmpty { params["oauth_token"] = token }
+        if !guest && !token.isEmpty { params["oauth_token"] = token }
         // A label release lists plain streams next to its encrypted ones, but
         // the plain ones answer 403/404: only when all of them refuse is the
         // track DRM-only.
         for tc in Self.streams(t).sorted(by: { rank($0) < rank($1) }) {
             guard var c = URLComponents(string: tc.str("url")) else { continue }
             c.queryItems = (c.queryItems ?? []) + params.map { URLQueryItem(name: $0.key, value: $0.value) }
-            guard let (data, code) = try? await get(c.url!) else { continue }
+            guard let (data, code) = try? await get(c.url!, guest: guest) else { continue }
             guard (200..<300).contains(code), let body = JSONText.parse(data) as? JSON,
                   let url = URL(string: body.str("url")), !body.str("url").isEmpty else {
                 ConsoleLog.shared.log("SoundCloud", "\(trackId): \(tc.obj("format")?.str("protocol") ?? "?") stream answered \(code)")
@@ -325,6 +347,48 @@ actor SoundCloud {
                           duration: Self.seconds(t))
         }
         return nil
+    }
+
+    /**
+     * The whole song as one file: an HLS AAC stream is an init segment and
+     * fragments of one fragmented MP4, so laid end to end they are a file
+     * AVPlayer plays like any other (the hot copy of a SoundCloud song). A
+     * progressive URL is fetched as it is.
+     */
+    nonisolated static func download(_ stream: Stream, to target: URL) async throws {
+        let http = URLSession.shared
+        func fetch(_ url: URL) async throws -> Data {
+            var req = URLRequest(url: url, timeoutInterval: 30)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            let (data, resp) = try await http.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code), !data.isEmpty else { throw Unplayable(reason: "SoundCloud CDN answered (code)") }
+            return data
+        }
+        var out = Data()
+        if stream.hls {
+            let list = String(decoding: try await fetch(stream.url), as: UTF8.self)
+            var parts: [URL] = []
+            for raw in list.split(whereSeparator: .isNewline) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("#EXT-X-KEY") && !line.contains("METHOD=NONE") { throw Unplayable(reason: "encrypted stream") }
+                if line.hasPrefix("#EXT-X-MAP:"), let r = line.range(of: "URI=\""), let end = line[r.upperBound...].firstIndex(of: "\"") {
+                    if let u = URL(string: String(line[r.upperBound..<end]), relativeTo: stream.url) { parts.append(u.absoluteURL) }
+                } else if !line.isEmpty && !line.hasPrefix("#") {
+                    if let u = URL(string: line, relativeTo: stream.url) { parts.append(u.absoluteURL) }
+                }
+            }
+            guard !parts.isEmpty else { throw Unplayable(reason: "empty SoundCloud playlist") }
+            for u in parts {
+                try Task.checkCancellation()
+                out.append(try await fetch(u))
+            }
+        } else {
+            out = try await fetch(stream.url)
+        }
+        try? FileManager.default.removeItem(at: target)
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try out.write(to: target, options: .atomic)
     }
 
     /**
