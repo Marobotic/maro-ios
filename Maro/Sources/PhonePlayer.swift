@@ -740,12 +740,15 @@ final class PhonePlayer {
             stallTask = UIApplication.shared.beginBackgroundTask(withName: "stalled") { [weak self] in
                 MainActor.assumeIsolated { self?.releaseStall() }
             }
+            // A background task lasts ~30 s; silence keeps the app alive for as long as the stall does.
+            AudioKeepAlive.shared.hold("stall")
         } else if !waiting {
             releaseStall()
         }
     }
 
     private func releaseStall() {
+        AudioKeepAlive.shared.release("stall")
         guard stallTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(stallTask)
         stallTask = .invalid
@@ -868,6 +871,7 @@ final class PhonePlayer {
 
     func pause() {
         wantsToPlay = false
+        AudioKeepAlive.shared.releaseAll()
         if spotifyUri != nil { return Spotify.shared.pause() }
         player.pause()
     }

@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.5.2"
-    CURRENT_PROJECT_VERSION: "52"
+    MARKETING_VERSION: "0.5.3"
+    CURRENT_PROJECT_VERSION: "53"
 targets:
   Maro:
     type: application

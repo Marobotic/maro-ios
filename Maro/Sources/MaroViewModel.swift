@@ -2144,7 +2144,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             preloadNext()
         }
         // The next song stays staged behind this one, also after the queue changed.
-        if playing && progress.duration > 1 && progress.duration - position <= 60 { stageNext() }
+        if playing && progress.duration > 1 && progress.duration - position <= 60 {
+            if upcomingIndex() == nil && state.localRepeat != "one" && !jamFollow && extendTriedTag != playTag {
+                extendTriedTag = playTag
+                continueAfterQueue(state.localTrack, thenPlay: false)
+            }
+            stageNext()
+        }
     }
 
     private var lastPlayhead = ""
@@ -2179,12 +2185,22 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         failStreak += 1
         state.localPreparing = false
         if failStreak >= skipStreakMax && state.localQueue.count > 1 {
-            log.warning("\(self.failStreak) songs in a row could not play; stopping")
-            failVisibly("Could not play the last few songs - stopped", "\(failStreak) songs in a row could not play; playback stopped", state.localTrack)
-            failStreak = 0
-            state.localPlaying = false
-            state.localError = "Could not play the last few songs"
-            phonePlayer?.stop()
+            // Never stop on our own: the network is probably gone for a while.
+            // Silence holds the app awake; the next song is tried after a pause
+            // that grows (5, 15, 30, 60 s), until something plays or the
+            // listener stops it.
+            let round = failStreak / skipStreakMax
+            let wait = [5.0, 15, 30, 60][min(round - 1, 3)]
+            log.warning("\(self.failStreak) songs in a row could not play; trying the next in \(Int(wait)) s")
+            failVisibly("Couldn't play the last few songs - trying the next in \(Int(wait)) s",
+                        "\(failStreak) songs in a row could not play; not stopping - the next is tried in \(Int(wait)) s", state.localTrack)
+            AudioKeepAlive.shared.hold("retry")
+            let tag = playTag
+            Task { @MainActor [weak self] in
+                await sleep(seconds: wait)
+                guard let self, tag == self.playTag, AudioKeepAlive.shared.holding else { return }
+                self.advance(auto: true, skipped: true)
+            }
             return
         }
         advance(auto: true, skipped: true)
@@ -2707,17 +2723,22 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     private var gapTask: UIBackgroundTaskIdentifier = .invalid
 
     private func holdForNextSong() {
+        AudioKeepAlive.shared.hold("gap")
         if gapTask != .invalid { return }
         let id = UIApplication.shared.beginBackgroundTask(withName: "next-song") { [weak self] in self?.releaseGap() }
         gapTask = id
         Task { @MainActor [weak self] in
             await sleep(seconds: 25)
             guard let self, self.gapTask == id else { return }
-            self.releaseGap()
+            // The task ends; the silence (AudioKeepAlive) stays until a song sounds.
+            UIApplication.shared.endBackgroundTask(id)
+            self.gapTask = .invalid
         }
     }
 
     private func releaseGap() {
+        AudioKeepAlive.shared.release("gap")
+        AudioKeepAlive.shared.release("retry")
         guard gapTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(gapTask)
         gapTask = .invalid
@@ -2775,8 +2796,69 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         } else if s.localRepeat == "all" {
             playLocalQueue(queue, 0, name: nil)
         } else if auto {
-            state.localPlaying = false
+            // The end of the queue: the music goes on with radio from the last
+            // song, as it would on Spotify - it stops only when the listener stops it.
+            continueAfterQueue(cur, thenPlay: true)
         }
+    }
+
+    private var extendingQueue = false
+    private var extendTriedTag = 0
+
+    /**
+     * Radio from the last song added after the queue, so the music never runs
+     * out. Called ahead (a minute before the end, so the next song is staged
+     * and starts with no gap) and, as a fallback, when the queue has ended.
+     */
+    private func continueAfterQueue(_ last: Track?, thenPlay: Bool) {
+        guard isPhone, !jamFollow, !extendingQueue, let last else {
+            if thenPlay && !extendingQueue { state.localPlaying = false }
+            return
+        }
+        extendingQueue = true
+        if thenPlay { AudioKeepAlive.shared.hold("gap") }
+        Task { @MainActor in
+            defer { extendingQueue = false }
+            let tracks = await radioTracks(last).tracks
+            let queue = state.localQueue
+            let fresh = tracks.filter { t in !queue.contains { $0.sameAs(t) } }
+            guard !fresh.isEmpty else {
+                pWarn("The queue ended and no radio was found for \(last.title)", last)
+                if thenPlay {
+                    // Nothing new to add: around the queue again rather than silence.
+                    if !queue.isEmpty { playReason = "auto-next"; playLocalQueue(queue, 0, name: nil) } else { state.localPlaying = false; AudioKeepAlive.shared.release("gap") }
+                }
+                return
+            }
+            let start = state.localQueue.count
+            state.localQueue = state.localQueue + fresh
+            localDirty = true
+            persistLocalQueueSoon(state.localQueue, name: state.localQueueName)
+            pInfo("Queue ending: added \(fresh.count) songs of radio from \(last.title) so the music goes on", last)
+            if thenPlay {
+                playReason = "auto-next"
+                playLocalQueue(state.localQueue, start, name: nil)
+            } else {
+                warm(Array(fresh.prefix(3)))
+                stageNext()
+            }
+        }
+    }
+
+    /** A song's radio: Spotify's for a Spotify song (signed in here), YouTube Music's otherwise. */
+    private func radioTracks(_ t: Track) async -> (id: String, tracks: [Track]) {
+        if t.source == "spotify" && Spotify.shared.hasLogin {
+            Spotify.shared.start()
+            if let r = await Spotify.shared.radio(t.id), !r.tracks.isEmpty { return ("sp:radio:" + t.id, r.tracks) }
+        }
+        var vid = videoIdOf(t).ifEmpty(t.videoId)
+        if vid.isEmpty && t.source == "ytm" { vid = t.id }
+        if vid.isEmpty {
+            let found = await YouTubeDirect.shared.search("\(t.title) \(t.artist)")
+            vid = (found.first(where: { Match.sameSong($0, t) }) ?? found.first)?.id ?? ""
+        }
+        if !vid.isEmpty, let r = try? await YouTubeMusic.shared.radio(vid), !r.isEmpty { return ("yt:radio:" + vid, r) }
+        return ("", [])
     }
 
     private func saveLocal(_ track: Track, _ videoId: String, announce: Bool) {
