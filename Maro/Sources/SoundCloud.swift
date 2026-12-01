@@ -369,7 +369,7 @@ actor SoundCloud {
         if stream.hls {
             let list = String(decoding: try await fetch(stream.url), as: UTF8.self)
             var parts: [URL] = []
-            for raw in list.split(whereSeparator: .isNewline) {
+            for raw in list.split(whereSeparator: { $0.isNewline }) {
                 let line = raw.trimmingCharacters(in: .whitespaces)
                 if line.hasPrefix("#EXT-X-KEY") && !line.contains("METHOD=NONE") { throw Unplayable(reason: "encrypted stream") }
                 if line.hasPrefix("#EXT-X-MAP:"), let r = line.range(of: "URI=\""), let end = line[r.upperBound...].firstIndex(of: "\"") {
