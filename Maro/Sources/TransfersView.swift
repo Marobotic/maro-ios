@@ -64,18 +64,34 @@ final class TransferWatch: NSObject, URLSessionTaskDelegate, @unchecked Sendable
 /**
  * The Transfers tab (the desktop's): what is downloading, its size, a bar,
  * the speed and its state, the overall line on top while anything moves, and
- * Clear for the finished rows. Shown only while it has rows.
+ * Clear for the finished rows. Song prep opens in its place.
  */
 struct TransfersView: View {
+    let state: UiState
+    let vm: MaroViewModel
     @ObservedObject private var transfers = Transfers.shared
+    @ObservedObject private var prep = SongPrep.shared
 
     var body: some View {
+        if prep.on {
+            VStack(spacing: 0) {
+                TabHead(text: "Song prep") { MButton("Transfers", kind: .primary) { prep.on = false } }
+                    .padding(.horizontal, 8)
+                SongPrepList(state: state, vm: vm)
+            }
+        } else {
+            downloads
+        }
+    }
+
+    private var downloads: some View {
         let list = transfers.list
         let items = list.items
         let live = items.filter(\.live)
         let finished = items.count - live.count
-        VStack(spacing: 0) {
-            TabHead(text: live.isEmpty ? "\(finished) finished" : "Transferring") {
+        return VStack(spacing: 0) {
+            TabHead(text: !live.isEmpty ? "Transferring" : finished > 0 ? "\(finished) finished" : "Transfers") {
+                MButton("Song prep", kind: .ghost) { prep.on = true }
                 if finished > 0 { MButton("Clear", kind: .ghost) { withAnimation(.easeOut(duration: 0.2)) { transfers.clear() } } }
             }
             .padding(.horizontal, 8)
@@ -97,14 +113,18 @@ struct TransfersView: View {
                 .padding(.bottom, 12)
                 .overlay(alignment: .bottom) { Rectangle().fill(Omp.line).frame(height: 1) }
             }
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(items) { TransferRow(item: $0) }
+            if items.isEmpty {
+                EmptyNote(message: "Nothing is downloading. Songs streaming and the next one warming up show here.")
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(items) { TransferRow(item: $0) }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
                 }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
     }
 }
@@ -155,7 +175,7 @@ private struct TransferRow: View {
 }
 
 /** The 3 pt bar: a track and its fill; a size not known yet slides a block across. */
-private struct TransferBar: View {
+struct TransferBar: View {
     let fraction: Double
     let color: Color
     var unknown = false

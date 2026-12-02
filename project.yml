@@ -81,6 +81,8 @@ targets:
       - path: Maro/Sources/JamLogic.swift
       - path: Maro/Sources/TransferMath.swift
       - path: Maro/Sources/AppRelease.swift
+      # The song menu's qualities, Song prep's rows and Undo in the queue.
+      - path: Maro/Sources/MenuLogic.swift
       - path: MaroTests
     settings:
       base:

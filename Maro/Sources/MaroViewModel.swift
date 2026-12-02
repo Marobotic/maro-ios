@@ -45,8 +45,8 @@ func sleep(seconds: Double) async {
 
 @MainActor
 final class MaroViewModel: ObservableObject, PhonePlayerEvents {
-    private let client = MaroClient()
-    private let deviceCache = DeviceCache()
+    let client = MaroClient()
+    let deviceCache = DeviceCache()
     private let prefs = UserDefaults.standard
 
     /** "Play music on this device only": out of the shared player (see there). */
@@ -90,10 +90,23 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * stopped at its first 50.
      */
     private var likedTracks: [Track] = []
-    /** The song just unliked, while its toast offers Undo; nil otherwise. */
-    @Published private(set) var undoUnlikeTrack: Track?
-    /** Where it sat in Liked, so Undo puts it back in its place. */
-    private var undoUnlikeIndex = 0
+    /**
+     * The change the toast on screen reports, while it can still be undone.
+     * `commit` runs once the toast has gone: a playlist edit is only sent
+     * then, and a removed download's files only deleted then, so Undo has
+     * nothing to ask of anyone and cannot fail.
+     */
+    struct ToastUndo {
+        let id: Int
+        let commit: () -> Void
+        let undo: () -> Void
+    }
+    @Published private(set) var toastUndo: ToastUndo?
+    private var toastUndoId = 0
+    /** Playlists deleted here: not drawn again from a snapshot older than the deletion. */
+    private var deletedPlaylists: Set<String> = []
+    /** Playlist edits go out one after another: a row's index counts on the edit before it. */
+    private var playlistEdits: Task<Void, Never>?
     /**
      * Until when (uptime) songs skip Spotify: it just failed to start one
      * (a connection dying on the way from Wi-Fi to 4G, or Spotify refusing
@@ -107,21 +120,21 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     // Which YouTube video plays each track, and what the droplet and phone hold.
     private var trackMap: [String: String] = [:]
-    private var serverCached: Set<String> = []
+    var serverCached: Set<String> = []
     private var serverMapLoaded = false
-    private var localFiles: [String: URL] = [:]
+    var localFiles: [String: URL] = [:]
     /** Every song played here, kept in the caches folder (the system may reclaim it). */
-    private var keptFiles: [String: URL] = [:]
+    var keptFiles: [String: URL] = [:]
     private var trackMapSave: Task<Void, Never>?
 
     private var pending: [String: Pending] = [:]
     private var warmAsked: [String: Double] = [:]
     private var phonePlayer: PhonePlayer?
     private var nowPlaying: NowPlaying?
-    private var playTag = 0
+    var playTag = 0
     private var retriedTag = 0
     private var tapAt: Double = 0
-    private var playRoute = ""
+    var playRoute = ""
     /** Why the next song starts: a tap, the last one ending, a skip. For the playback log. */
     private var playReason = "tap"
     /** The YouTube id the sounding copy is of ("" for SoundCloud and Spotify streams). */
@@ -512,7 +525,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         return nil
     }
 
-    private func musicDirectory() -> URL {
+    func musicDirectory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Maro", isDirectory: true)
     }
 
@@ -538,7 +551,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         return out
     }
 
-    private func videoIdOf(_ t: Track) -> String {
+    func videoIdOf(_ t: Track) -> String {
         let vid = !t.videoId.isEmpty ? t.videoId : t.source == "ytm" ? t.id : (trackMap[t.id] ?? "")
         // A copy that turned out to be a different recording is never used for this song again.
         return !vid.isEmpty && t.source != "ytm" && rejectedCopies.contains("\(t.id)|\(vid)") ? "" : vid
@@ -565,7 +578,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         trackMap.merge(map) { _, new in new }
         localFiles = indexLocalFiles()
         keptFiles = indexKeptFiles()
-        state.songs = songs.filter { localFiles[videoIdOf($0)] != nil }
+        state.songs = songs.filter(isDownloaded)
     }
 
     private func refreshTrackMap() async {
@@ -591,7 +604,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
     }
 
-    private func refreshPhoneStorage() {
+    func refreshPhoneStorage() {
         let home = URL(fileURLWithPath: NSHomeDirectory())
         let values = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
         let music = (try? FileManager.default.contentsOfDirectory(at: musicDirectory(), includingPropertiesForKeys: nil)) ?? []
@@ -652,11 +665,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * in the music directory plus whatever maps to them. Kept on the state so
      * rows can grey out songs that will not play.
      */
-    private func publishLocalAvailable() {
+    func publishLocalAvailable() {
         var available = Set(localFiles.keys)
         for t in state.songs {
             let v = videoIdOf(t)
             if !v.isEmpty { available.insert(v) }
+            // SoundCloud's own copy is filed under its own name.
+            if t.source == "sc" && localFiles[Self.scKey(t.id)] != nil { available.insert(t.id) }
         }
         // One song, several ids: search results come back keyed by the source
         // id while the file is keyed by its video id, so register every id
@@ -666,7 +681,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         if state.localAvailable != available { state.localAvailable = available }
         // The desktop's saved-set is the phone's business to tell, whichever
         // device is playing, so it is pushed here on connect and every change.
-        if state.signedIn && !available.isEmpty {
+        if state.signedIn {
             let body: JSON = ["device": deviceId(), "name": Omp.phoneName, "saved": available.sorted()]
             Task { _ = await client.postAction("phone.state", body) }
         }
@@ -970,11 +985,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * A press while another device makes the sound: the droplet hands it to
      * that device, or to this phone when that one has gone away.
      */
-    private func remote(_ action: String, _ payload: JSON = [:]) {
+    private func remote(_ action: String, _ payload: JSON = [:], done: String = "") {
         let client = client, me = deviceId()
         Task {
             if !(await client.playerCommand(action, payload, from: me)) {
                 showStatus("Could not reach the playing device", "error")
+            } else if !done.isEmpty {
+                showStatus(done, "ok")
             }
         }
     }
@@ -1073,7 +1090,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
         // The saved song lists first: the rows' counts are their lengths.
         mergeSaved(Sync.savedPlaylists(snap.obj("savedPlaylists")))
-        s.library = Sync.library(snap.obj("playlists"))
+        s.library = Sync.library(snap.obj("playlists")).filter { $0.isHeader || $0.source != "local" || !deletedPlaylists.contains($0.id) }
         applyCounts(&s)
         // What the desktop streams and downloads at: its setting, shared.
         if let quality = snap.obj("quality") {
@@ -1276,7 +1293,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     private func canPlayOffline(_ track: Track) -> Bool {
         let v = videoIdOf(track)
-        return !v.isEmpty && localFiles[v] != nil
+        return !v.isEmpty && localFiles[v] != nil || track.source == "sc" && hotFile(Self.scKey(track.id)) != nil
     }
 
     private func startTrack(_ track: Track) {
@@ -1295,7 +1312,9 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         // Settings. Picked by hand, a full upload by someone else will do and
         // a saved copy is skipped (as on the desktop); the standing setting
         // only takes the artist's own upload.
-        let oneOff = oneOffPrefer.removeValue(forKey: track.id)
+        // Then this song's own pick in Song prep, before Settings.
+        let picked = oneOffPrefer[track.id] == nil ? SongPrep.shared.pick(track).play : ""
+        let oneOff = oneOffPrefer.removeValue(forKey: track.id) ?? (picked == "spotify" ? "spotify" : nil)
         let prefer = oneOff ?? state.playbackSource
         spotifyHandoffAllowedTag = oneOff == nil && prefer == "spotify" && state.playbackSource == "spotify" ? tag : 0
         // The saved choice stays as it is; this phone just can't follow it now.
@@ -1322,6 +1341,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
               details: "duration \(Omp.fmtTime(track.duration)) \u{B7} Spotify player "
                 + (Spotify.shared.ready ? "ready" : Spotify.shared.hasLogin ? "not connected yet" : "signed out")
                 + " \u{B7} " + (state.online ? "online" : "offline"))
+        if playPicked(track, oneOff == "jukebox" ? "server" : picked, tag: tag) { return }
         if prefer == "spotify" && track.source == "spotify" && Spotify.shared.hasLogin {
             let connecting = !Spotify.shared.ready && uptime() >= spotifyRestUntil
             if !spotifyCanStart() {
@@ -1369,7 +1389,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         startUsual(track, tag: tag)
     }
 
-    private func startUsual(_ track: Track, tag: Int) {
+    func startUsual(_ track: Track, tag: Int) {
         let videoId = videoIdOf(track)
         let saved = (localFiles[videoId] ?? keptFiles[videoId]).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         if !saved, track.source == "ytm", let why = state.gone[videoId] {
@@ -1500,7 +1520,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * A YouTube song the droplet has no copy of: straight from YouTube, the
      * guest stream. Nothing is asked of any other device.
      */
-    private func playYouTubeDirect(_ videoId: String, track: Track, tag: Int, at start: Double = 0, play: Bool = true) {
+    func playYouTubeDirect(_ videoId: String, track: Track, tag: Int, at start: Double = 0, play: Bool = true) {
         playRoute = "youtube"
         Task { @MainActor in
             do {
@@ -1785,7 +1805,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * A song seen on screen has been asked already; one that has not waits at
      * most a moment for the answer, then plays the original.
      */
-    private func playStreamAtTier(_ videoId: String, tag: Int, duration: Double, at start: Double = 0, play: Bool = true) {
+    func playStreamAtTier(_ videoId: String, tag: Int, duration: Double, at start: Double = 0, play: Bool = true) {
         func go() {
             guard tag == playTag else { return }
             let v = AudioCache.variant(videoId)
@@ -1846,11 +1866,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     // -- the playback log (round 2 M.1) ---------------------------------------
 
-    private func pInfo(_ msg: String, _ t: Track? = nil, _ source: String? = nil, details: String = "") {
+    func pInfo(_ msg: String, _ t: Track? = nil, _ source: String? = nil, details: String = "") {
         ConsoleLog.shared.info("Playback", msg, t ?? state.localTrack, source: source, details: details)
     }
 
-    private func pWarn(_ msg: String, _ t: Track? = nil, _ source: String? = nil, details: String = "") {
+    func pWarn(_ msg: String, _ t: Track? = nil, _ source: String? = nil, details: String = "") {
         ConsoleLog.shared.warn("Playback", msg, t ?? state.localTrack, source: source, details: details)
     }
 
@@ -2389,7 +2409,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     static func scKey(_ id: String) -> String { "sc-" + id }
 
     /** A whole copy of `key` (a video id or scKey) on the phone, if there is one. */
-    private func hotFile(_ key: String) -> URL? {
+    func hotFile(_ key: String) -> URL? {
         guard !key.isEmpty, let f = localFiles[key] ?? keptFiles[key], FileManager.default.fileExists(atPath: f.path) else { return nil }
         return f
     }
@@ -2411,7 +2431,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     /** The server's copy at the tier, when the one saved here is clearly worse and it is reachable. */
     private func betterThanSaved(_ videoId: String, _ t: Track) -> (saved: Int, variant: AudioCache.Variant)? {
-        guard state.online, !videoId.isEmpty, serverCached.contains(videoId), let f = hotFile(videoId),
+        guard state.online, !videoId.isEmpty, serverCached.contains(videoId), !keepsItsCopy(videoId, t), let f = hotFile(videoId),
               let v = AudioCache.variant(videoId), v.inTier, v.name.contains(".") else { return nil }
         let kbps = Self.fileKbps(f, t.duration)
         return kbps > 0 && v.kbps >= kbps + 24 ? (kbps, v) : nil
@@ -2585,6 +2605,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     private func stageable(_ t: Track, index: Int) async -> (AVURLAsset, StagePlan)? {
         if oneOffPrefer[t.id] != nil { return nil }
+        // Picked in Song prep: started the picked way at the end (a file here can wait behind).
+        if !["", "phone", "sc"].contains(SongPrep.shared.pick(t).play) { return nil }
         let prefer = state.playbackSource
         if t.source == "spotify" && Spotify.shared.hasLogin { return nil }      // Spotify's own player stages it
         if prefer == "sc" && t.source != "sc" { return nil }                    // a match to search for first
@@ -3814,18 +3836,37 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     }
 
     /**
-     * "Share in..." (round 2 M.3): the song's link on `service` - spotify, ytm,
-     * youtube or sc - handed to the share sheet. The exact page when the song
-     * is from that service (or has a known match there), else that service's
-     * search for "artist title". SoundCloud: the track's own page for a
-     * SoundCloud song or one with a SoundCloud match.
+     * Share > Copy a link: the song's link on `service` - spotify, ytm,
+     * youtube or sc. The exact page when the song is from that service (or has
+     * a known match there), else that service's search for "artist title".
+     * SoundCloud: the track's own page for a SoundCloud song or one with a
+     * SoundCloud match.
      */
-    func shareIn(_ t: Track, _ service: String) {
+    func copyLink(_ t: Track, on service: String) {
         Task { @MainActor in
             let url = await linkOn(t, service)
-            if url.isEmpty { return showStatus("No \(Omp.sourceLabel(service)) link for this song", "error") }
-            presentShareSheet(url, subject: ConsoleLog.songOf(t))
+            let name = service == "youtube" ? "YouTube" : Omp.sourceLabel(service)
+            if url.isEmpty { return showStatus("No \(name) version of this song", "error") }
+            copyLink(url, name)
         }
+    }
+
+    /** Share > Open in: the same page, opened there. */
+    func openIn(_ t: Track, _ service: String) {
+        Task { @MainActor in openUrl(await linkOn(t, service)) }
+    }
+
+    /** Jukebox's own page for the song: a YouTube song by its id, another by its YouTube twin's. */
+    func copyJukeboxLink(_ t: Track) {
+        let id = videoIdOf(t).ifEmpty(t.id)
+        if id.isEmpty { return }
+        copyLink("https://marobotic.dev/jukebox/s/" + MaroClient.escape(id), "Jukebox")
+    }
+
+    /** The server stores this song's audio (the menu's Play on > Jukebox). */
+    func onServer(_ t: Track) -> Bool {
+        let v = videoIdOf(t)
+        return !v.isEmpty && serverCached.contains(v)
     }
 
     /** "Copy link": the song's own page on the service it is from. */
@@ -3962,9 +4003,12 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     func removeQueueIndex(_ i: Int) {
         if jamFollow { return jamRefuse("In a jam only the host changes the queue") }
-        if !isPhone { return remote("queue.remove", ["index": i]) }
+        // Another device's queue: no Undo, as on the desktop.
+        if !isPhone { return remote("queue.remove", ["index": i], done: state.queue[safe: i].map { "Removed from queue: \($0.title)" } ?? "") }
         guard state.localQueue.indices.contains(i) else { return }
         let wasCurrent = i == state.localQueueIndex
+        let gone = state.localQueue[i]
+        let head = Progress(position: progress.at(uptime()), duration: progress.duration, playing: false, anchor: uptime())
         if wasCurrent { phonePlayer?.stop() }
         var s = state
         s.localQueue.remove(at: i)
@@ -3978,6 +4022,17 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             s.localPlaying = false
         }
         state = s
+        showUndo("Removed from queue: \(gone.title)") { [weak self] in
+            guard let self else { return }
+            var s = self.state
+            // The playing row comes back paused where it was, unless something else plays by now.
+            let restore = wasCurrent && s.localTrack == nil
+            QueueUndo.putBack(gone, at: i, into: &s.localQueue, current: &s.localQueueIndex, wasCurrent: restore)
+            if restore { s.localTrack = gone }
+            self.state = s
+            if restore { self.progress = Progress(position: head.position, duration: head.duration, playing: false, anchor: uptime()) }
+            self.showStatus("Back in the queue", "info")
+        }
     }
 
     func moveQueue(_ from: Int, _ to: Int) {
@@ -4005,8 +4060,12 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         // The account snapshot may still hold the old songs for a while: mark
         // the clear so the merge guard adopts the empty queue.
         queueClearedAt = uptime()
-        if !isPhone { return remote("queue.clear") }
+        let count = state.displayState().queue.count
+        let msg = "Queue cleared" + (count > 0 ? " (\(count) \(count == 1 ? "track" : "tracks"))" : "")
+        if !isPhone { return remote("queue.clear", done: msg) }
         localDirty = true
+        let was = state
+        let head = Progress(position: progress.at(uptime()), duration: progress.duration, playing: false, anchor: uptime())
         phonePlayer?.stop()
         var s = state
         s.localQueue = []
@@ -4016,17 +4075,31 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         s.localPreparing = false
         state = s
         progress = Progress()
+        showUndo(msg) { [weak self] in
+            guard let self else { return }
+            self.queueClearedAt = -.infinity
+            var s = self.state
+            // Something queued since the clear stays, after the old queue.
+            let added = s.localQueue
+            let playing = s.localTrack != nil && s.localQueueIndex >= 0
+            s.localQueue = was.localQueue + added
+            s.localQueueName = was.localQueueName
+            s.localQueueIndex = playing ? was.localQueue.count + s.localQueueIndex : was.localQueueIndex
+            if !playing { s.localTrack = was.localTrack }
+            self.state = s
+            // Play picks the song up where it was.
+            if !playing { self.progress = Progress(position: head.position, duration: head.duration, playing: false, anchor: uptime()) }
+            self.showStatus("Queue restored", "info")
+        }
     }
 
     func clearHistory() { send("history.clear") }
 
+    /** Save offline: on this phone, whichever device plays. */
     func saveOffline(_ t: Track) {
         if t.id.isEmpty { return }
-        if !isPhone {
-            send("offline.add", ["track": t.toJSON()])
-            showStatus("Saving \(t.title)…", "info")
-            return
-        }
+        // A SoundCloud song is saved as SoundCloud's own copy, the one that plays.
+        if t.source == "sc" { return saveSong(t, pick: "sc") }
         let videoId = videoIdOf(t)
         if !videoId.isEmpty && localFiles[videoId] != nil {
             showStatus("\(t.title) is already on this phone", "ok")
@@ -4072,21 +4145,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             }
             log.warning("a like did not reach the account")
         }
-        showStatus(liked ? "Unliked \(t.title.ifBlank("the song"))" : "Liked", "ok")
-        if liked {
-            // Set after showStatus, which clears any older Undo.
-            undoUnlikeTrack = t
-            undoUnlikeIndex = unlikedAt
+        if !liked { return showStatus("Liked", "ok") }
+        showUndo("Removed from Liked: \(t.title.ifBlank("the song"))") { [weak self] in
+            guard let self else { return }
+            // Back in its place in Liked.
+            if !self.state.isLiked(t) { self.likeTrack(t, at: unlikedAt) }
+            self.showStatus("Liked again", "info")
         }
-    }
-
-    /** The toast's Undo: like the song again, back in its place in Liked. */
-    func undoUnlike() {
-        guard let t = undoUnlikeTrack else { return }
-        let index = undoUnlikeIndex
-        undoUnlikeTrack = nil
-        if !state.isLiked(t) { likeTrack(t, at: index) }
-        showStatus("Back in Liked", "ok")
     }
 
     // -- playlists ----------------------------------------------------------
@@ -4380,7 +4445,88 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     func renamePlaylist(_ id: String, _ name: String) { send("playlist.rename", ["id": id, "name": name]) }
 
-    func deletePlaylist(_ id: String) { send("playlist.delete", ["id": id]) }
+    /** Gone from the library at once; the account is told when the toast (and its Undo) has gone. */
+    func deletePlaylist(_ id: String) {
+        let name = state.playlists.first { $0.id == id }?.name ?? ""
+        let before = state.library
+        deletedPlaylists.insert(id)
+        state.library = before.filter { $0.isHeader || $0.source != "local" || $0.id != id }
+        func restore() {
+            deletedPlaylists.remove(id)
+            guard let at = before.firstIndex(where: { !$0.isHeader && $0.source == "local" && $0.id == id }),
+                  !state.library.contains(where: { !$0.isHeader && $0.source == "local" && $0.id == id }) else { return }
+            state.library.insert(before[at], at: min(at, state.library.count))
+        }
+        showUndo("Deleted \(name.ifBlank("the playlist"))", commit: { [weak self] in
+            self?.sendPlaylistEdit("playlist.delete", ["id": id], failed: restore)
+        }, undo: { [weak self] in
+            restore()
+            self?.showStatus("Playlist restored", "info")
+        })
+    }
+
+    /** Playlist edits reach the account in the order they were made. */
+    private func sendPlaylistEdit(_ action: String, _ payload: JSON, failed: @escaping () -> Void) {
+        let before = playlistEdits, client = client
+        playlistEdits = Task { @MainActor in
+            await before?.value
+            if !(await client.postAction(action, payload)) {
+                failed()
+                showStatus("Command not delivered to the desktop.", "error")
+            }
+        }
+    }
+
+    func addToPlaylist(_ row: LibraryRow, _ t: Track) {
+        let client = client
+        Task {
+            let ok = await client.postAction("playlist.add", ["id": row.id, "track": t.toJSON()])
+            showStatus(ok ? "Added to \(row.name.ifBlank("playlist"))" : "Command not delivered to the desktop.", ok ? "ok" : "error")
+        }
+    }
+
+    /** One song out of a playlist of our own: sent when the toast has gone, so Undo only puts the row back. */
+    func removeFromPlaylist(_ row: LibraryRow, _ index: Int, _ t: Track) {
+        // The toast before this one settles first: its edit must go out ahead of this one's index.
+        settleUndo()
+        guard state.selectedPlaylist?.id == row.id, state.playlistTracks[safe: index]?.sameAs(t) == true else { return }
+        let gone = state.playlistTracks[index]
+        state.playlistTracks.remove(at: index)
+        state.playlistTotal = max(0, state.playlistTotal - 1)
+        keepOpenList(row)
+        func restore() {
+            guard state.selectedPlaylist?.id == row.id, state.selectedPlaylist?.source == row.source else {
+                // Closed since: its kept copy is read again from the account when it opens.
+                let key = playlistKey(row), cache = deviceCache
+                Task.detached {
+                    guard let c = cache.playlist(key) else { return }
+                    var tracks = c.tracks
+                    tracks.insert(gone, at: min(index, tracks.count))
+                    cache.savePlaylist(key, tracks, total: c.total + 1, hasMore: c.hasMore)
+                }
+                return
+            }
+            state.playlistTracks.insert(gone, at: min(index, state.playlistTracks.count))
+            state.playlistTotal += 1
+            keepOpenList(row)
+        }
+        showUndo("Removed from \(row.name.ifBlank("the playlist")): \(t.title)", commit: { [weak self] in
+            self?.sendPlaylistEdit("playlist.removeTrack", ["id": row.id, "index": index], failed: restore)
+        }, undo: { [weak self] in
+            restore()
+            self?.showStatus("Back in the playlist", "info")
+        })
+    }
+
+    /** The open list as it now is, in its kept copy and its row's count. */
+    private func keepOpenList(_ row: LibraryRow) {
+        let key = playlistKey(row), cache = deviceCache, s = state
+        Task.detached { cache.savePlaylist(key, s.playlistTracks, total: s.playlistTotal, hasMore: s.playlistHasMore) }
+        if !s.playlistHasMore {
+            keptCounts["\(row.source):\(row.id)"] = s.playlistTracks.count
+            recount()
+        }
+    }
 
     /** Save offline on the desktop; the count said is the songs we hold for it. */
     func savePlaylistOffline(_ row: LibraryRow) {
@@ -5464,15 +5610,35 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     func consoleFocusSeen() { state.consoleFocus = 0 }
 
+    /** A change the user made, with Undo while its toast shows (the desktop's undoToast). */
+    func showUndo(_ msg: String, commit: @escaping () -> Void = {}, undo: @escaping () -> Void) {
+        showStatus(msg, "ok")               // settles the toast before it
+        toastUndoId += 1
+        toastUndo = ToastUndo(id: toastUndoId, commit: commit, undo: undo)
+    }
+
+    func pressUndo() {
+        guard let u = toastUndo else { return }
+        toastUndo = nil
+        u.undo()
+    }
+
+    /** The toast has gone (or the app is leaving): the change stands. */
+    private func settleUndo() {
+        guard let u = toastUndo else { return }
+        toastUndo = nil
+        u.commit()
+    }
+
     func showStatus(_ msg: String, _ kind: String, entry: Int = 0) {
-        undoUnlikeTrack = nil
+        settleUndo()
         state.statusMsg = msg
         state.statusKind = kind
         state.statusEntry = entry
     }
 
     func clearStatus() {
-        undoUnlikeTrack = nil
+        settleUndo()
         state.statusMsg = ""
     }
 
@@ -5558,6 +5724,8 @@ extension MaroViewModel: DeviceLinkHost {
             return
         }
         link.stopLan()
+        // iOS may end the app from here: a change still waiting on its toast goes out now.
+        settleUndo()
     }
 
 }

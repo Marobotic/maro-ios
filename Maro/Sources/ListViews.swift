@@ -28,7 +28,7 @@ struct ViewArea: View {
             case Sync.viewSongs: SongsView(state: state, vm: vm)
             case Sync.viewRecent: RecentView(state: state, vm: vm)
             case Sync.viewSearch: SearchView(state: state, vm: vm)
-            case Sync.viewTransfers: TransfersView()
+            case Sync.viewTransfers: TransfersView(state: state, vm: vm)
             default: QueueView(state: state, vm: vm, jump: queueJump)
             }
         }
@@ -114,62 +114,6 @@ final class VisibleRows: ObservableObject {
             if !visible.isEmpty { vm.prefetchVisible(visible) }
         }
     }
-}
-
-@MainActor
-func trackMenu(_ track: Track, liked: Bool, vm: MaroViewModel, present: @escaping (OmpDialog?) -> Void = { _ in }) -> OmpDialog {
-    typealias Item = OmpDialog.Item
-    // Tapping the row already plays it; this is for when you care
-    // where it comes from. Each falls back if that service cannot.
-    var items: [Item] = [
-        // In the one service order: YouTube, Spotify, SoundCloud.
-        Item(icon: .ytm, label: "Play on YouTube Music", logo: "ytm") { vm.playOn(track, "ytm") },
-        Item(icon: .spotify, label: "Play on Spotify", logo: "spotify") { vm.playOn(track, "spotify") },
-        Item(icon: .sc, label: "Play on SoundCloud", logo: "sc") { vm.playOn(track, "sc") },
-        Item(icon: .next, label: "Play next") { vm.queueNext(track) },
-        // Songs like this one: Spotify's radio for a Spotify song, YouTube Music's otherwise.
-        Item(icon: .radio, label: "Start radio") { vm.startRadio(track) },
-    ]
-    if !track.artist.isEmpty {
-        items.append(Item(icon: .user, label: "Go to artist") { vm.openArtist(track.artistNames.first ?? track.artist, id: track.artistId) })
-    }
-    if !track.album.isEmpty {
-        items.append(Item(icon: .disc, label: "Go to album") { vm.openAlbum(of: track) })
-    }
-    // "Add to queue" only for a song that is not queued yet; "Play next" moves one that is.
-    if !vm.isQueued(track) {
-        items.append(Item(icon: .addQueue, label: "Add to queue") { vm.addToQueue(track) })
-    }
-    items += [
-        Item(icon: .download, label: "Save offline") { vm.saveOffline(track) },
-        // A cover that is wrong, broken or blurry: thrown away and fetched again.
-        Item(icon: .brush, label: "Fix artwork") { vm.fixArtwork(track) },
-        // Unlike asks first: the menu gives way to the Yes / No question.
-        Item(icon: .heart, label: liked ? "Unlike" : "Like", closes: !liked, tint: liked ? Omp.soft : Omp.foreground) {
-            if liked {
-                present(.unlike(title: track.title, onYes: { vm.likeTrack(track) }))
-            } else {
-                vm.likeTrack(track)
-            }
-        },
-        Item(icon: .bell, label: "Set as alarm") { vm.setAsAlarm(track) },
-        // "Share in..." (round 2 M.3): the same list on every app.
-        Item(icon: .link, label: "Share in\u{2026}", closes: false) { present(shareMenu(track, vm: vm)) },
-    ]
-    return .songMenu(track: track, items: items)
-}
-
-@MainActor
-func shareMenu(_ track: Track, vm: MaroViewModel) -> OmpDialog {
-    typealias Item = OmpDialog.Item
-    return .songMenu(track: track, items: [
-        // Every service list in one order, as the desktop: (Jukebox,) YouTube, Spotify, SoundCloud.
-        Item(icon: .ytm, label: "YouTube Music", logo: "ytm") { vm.shareIn(track, "ytm") },
-        Item(icon: .ytm, label: "YouTube", logo: "youtube") { vm.shareIn(track, "youtube") },
-        Item(icon: .spotify, label: "Spotify", logo: "spotify") { vm.shareIn(track, "spotify") },
-        Item(icon: .sc, label: "SoundCloud", logo: "sc") { vm.shareIn(track, "sc") },
-        Item(icon: .link, label: "Copy link") { vm.copySongLink(track) },
-    ])
 }
 
 /**
@@ -346,7 +290,7 @@ private struct QueueView: View {
                                     addedBy: track.addedBy,
                                     onRemove: { withAnimation(.easeIn(duration: 0.2)) { vm.removeQueueIndex(index) } },
                                     onPlay: { vm.playQueueIndex(index) },
-                                    onMenu: { present(trackMenu(track, liked: state.isLiked(track), vm: vm, present: present)) }
+                                    onMenu: { present(trackMenu(track, at: .queue(index), vm: vm, present: present)) }
                                 )
                                 .id(index)
                                 .onAppear { visible.appear(index, state.queue, vm) }
@@ -648,7 +592,7 @@ private struct PlaylistDetail: View {
                                 available: state.canPlay(track),
                                 loading: !shown.loadingKey.isEmpty,
                                 onPlay: { vm.playTrack(track, context: tracks, name: row.name, index: index) },
-                                onMenu: { present(trackMenu(track, liked: state.isLiked(track), vm: vm, present: present)) }
+                                onMenu: { present(trackMenu(track, at: .playlist(row, index), vm: vm, present: present)) }
                             )
                             .onAppear {
                                 visible.appear(index, tracks, vm)
@@ -699,7 +643,7 @@ struct TrackList: View {
                         when: when(track),
                         loading: !shown.loadingKey.isEmpty,
                         onPlay: { onPlay(index, track) },
-                        onMenu: { present(trackMenu(track, liked: state.isLiked(track), vm: vm, present: present)) }
+                        onMenu: { present(trackMenu(track, vm: vm, present: present)) }
                     )
                     .onAppear { visible.appear(index, tracks, vm) }
                     .onDisappear { visible.disappear(index) }

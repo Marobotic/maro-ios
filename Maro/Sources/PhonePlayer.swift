@@ -40,7 +40,11 @@ enum AudioCache {
         return t.isEmpty || t == "spotify" ? "max" : t
     }
 
+    /** The copy picked for one song in Song prep: it plays whatever the tier says. */
+    static var picked: [String: Variant] = [:]
+
     static func variant(_ videoId: String) -> Variant? {
+        if let p = picked[videoId] { return p }
         guard let v = variants[videoId], v.tier == rung() else { return nil }
         return v
     }

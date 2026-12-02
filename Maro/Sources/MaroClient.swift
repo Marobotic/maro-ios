@@ -308,6 +308,17 @@ final class MaroClient: @unchecked Sendable {
         return out
     }
 
+    /** What the droplet stores of a song, per quality, measured; nil when it could not be asked. */
+    func audioTiers(_ videoId: String) async -> [String: ServerCopy]? {
+        guard let resp = try? await call("GET", "/audio/" + Self.escape(videoId) + "/tiers", timeout: 8),
+              let tiers = resp.obj("tiers") else { return nil }
+        var out: [String: ServerCopy] = [:]
+        for (tier, value) in tiers {
+            if let row = value as? JSON { out[tier] = ServerCopy(kbps: row.int("kbps"), bytes: row.int64("bytes")) }
+        }
+        return out
+    }
+
     /** The droplet's per-second kbps of one stored copy, or nil. */
     func timeline(_ videoId: String, copy: String) async -> [Int]? {
         let q = copy.isEmpty ? "" : "?f=" + Self.escape(copy)

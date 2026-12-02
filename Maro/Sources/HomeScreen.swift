@@ -53,12 +53,20 @@ enum OmpDialog: Identifiable {
         var bold = false
         /** A service's real logo (see BrandLogo) in place of the glyph. */
         var logo = ""
+        /** Opens another list: a chevron at its end. */
+        var opens = false
+        /** A heading between rows ("Play on"), not a button. */
+        var heading = false
         let action: () -> Void
+
+        static func section(_ label: String) -> Item { Item(icon: nil, label: label, closes: false, heading: true) {} }
     }
 
     case menu(title: String, items: [Item])
     /** A song's menu: its cover, title and artist on top. */
     case songMenu(track: Track, items: [Item])
+    /** The song menu's Quality list: live, it follows what is being saved. */
+    case songQuality(track: Track, vm: MaroViewModel, back: Item, present: (OmpDialog?) -> Void)
     case name(title: String, placeholder: String, confirm: String, initial: String, onConfirm: (String) -> Void)
     case confirm(message: String, confirm: String, onConfirm: () -> Void)
     case password(title: String, confirm: String, onConfirm: (String) -> Void)
@@ -69,6 +77,7 @@ enum OmpDialog: Identifiable {
         switch self {
         case .menu(let t, _): return "menu:" + t
         case .songMenu(let t, _): return "song:" + t.source + ":" + t.id
+        case .songQuality(let t, _, _, _): return "song:" + t.source + ":" + t.id
         case .name(let t, _, _, _, _): return "name:" + t
         case .confirm(let m, _, _): return "confirm:" + m
         case .password(let t, _, _): return "password:" + t
@@ -354,7 +363,6 @@ private struct TabsRow: View {
     @Binding var queueJump: Int
     let wide: Bool
     @Namespace private var pill
-    @ObservedObject private var transfers = Transfers.shared
 
     var body: some View {
         // Round 2 L: an empty queue hides Queue, no lyrics hides Lyrics; both come back by themselves.
@@ -362,8 +370,7 @@ private struct TabsRow: View {
         let shownTabs = tabs.filter { tab in
             if tab.key == Sync.viewQueue { return !wide && !emptyQueue }
             if tab.key == Sync.viewLyrics { return !state.noLyrics }
-            // Only while something downloads, or finished rows wait for Clear.
-            if tab.key == Sync.viewTransfers { return !transfers.list.items.isEmpty }
+            // Transfers is always a tab, as on the desktop: Song prep is in it.
             return true
         }
         let selected = wide && state.view == Sync.viewQueue ? Sync.viewLyrics : state.view
@@ -397,10 +404,6 @@ private struct TabsRow: View {
             .onChange(of: selected) { withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(selected) } }
         }
         .frame(height: 32)
-        // Cleared while open: back to the library.
-        .onChange(of: transfers.list.items.isEmpty) { _, empty in
-            if empty && state.view == Sync.viewTransfers { vm.selectTab(Sync.viewPlaylists) }
-        }
     }
 }
 
@@ -430,10 +433,10 @@ struct Toast: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    // Just unliked: one tap puts it back.
-                    if vm.undoUnlikeTrack != nil {
+                    // A change that can be taken back: one tap does.
+                    if vm.toastUndo != nil {
                         Spacer(minLength: 0)
-                        Button { withAnimation(.easeOut(duration: 0.2)) { vm.undoUnlike() } } label: {
+                        Button { withAnimation(.easeOut(duration: 0.2)) { vm.pressUndo() } } label: {
                             OmpText("Undo", size: 12.5, color: Omp.soft, bold: true)
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
@@ -453,9 +456,10 @@ struct Toast: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 16)
                 .onTapGesture { vm.clearStatus() }
-                .task(id: msg) {
+                // The same words about another change start the clock again.
+                .task(id: "\(vm.toastUndo?.id ?? 0)|" + msg) {
                     // Long enough to reach Undo.
-                    await sleep(seconds: error ? 8 : vm.undoUnlikeTrack != nil ? 6 : 4)
+                    await sleep(seconds: error ? 8 : vm.toastUndo != nil ? 6 : 4)
                     if !Task.isCancelled { withAnimation(.easeOut(duration: 0.2)) { vm.clearStatus() } }
                 }
                 .transition(.opacity.combined(with: .offset(y: 16)))
@@ -713,20 +717,9 @@ private struct DialogView: View {
                     .frame(minHeight: 36, alignment: .leading)
             } items: { items }
         case .songMenu(let track, let items):
-            menuBox {
-                HStack(spacing: 10) {
-                    CoverArt(track: track, icon: Omp.sourceGlyph(track.source), size: 36)
-                    VStack(alignment: .leading, spacing: 4) {
-                        OmpText(track.title.ifBlank(track.id), size: 12, color: Omp.foreground, bold: true)
-                        if !track.artist.isEmpty { OmpText(track.artist, size: 10.5, color: Omp.t3) }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 8)
-                .padding(.top, 6)
-                .padding(.bottom, 10)
-                .frame(minHeight: 48)
-            } items: { items }
+            menuBox { songHead(track) } items: { items }
+        case .songQuality(let track, let vm, let back, let present):
+            menuBox { songHead(track) } items: { [back] } more: { QualityRows(track: track, vm: vm, present: present) }
         case .name(let title, let placeholder, let confirm, _, let onConfirm):
             let submit = { if !text.isBlank { onConfirm(text.trimmingCharacters(in: .whitespaces)); dismiss() } }
             card {
@@ -780,13 +773,42 @@ private struct DialogView: View {
         }
     }
 
+    private func songHead(_ track: Track) -> some View {
+        HStack(spacing: 10) {
+            CoverArt(track: track, icon: Omp.sourceGlyph(track.source), size: 36)
+            VStack(alignment: .leading, spacing: 4) {
+                OmpText(track.title.ifBlank(track.id), size: 12, color: Omp.foreground, bold: true)
+                if !track.artist.isEmpty { OmpText(track.artist, size: 10.5, color: Omp.t3) }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .frame(minHeight: 48)
+    }
+
     private func menuBox<Head: View>(@ViewBuilder head: () -> Head, items: () -> [OmpDialog.Item]) -> some View {
+        menuBox(head: head, items: items, more: { EmptyView() })
+    }
+
+    private func menuBox<Head: View, More: View>(@ViewBuilder head: () -> Head, items: () -> [OmpDialog.Item],
+                                                 @ViewBuilder more: () -> More) -> some View {
         let list = items()
+        let extra = more()
         let shape = RoundedRectangle(cornerRadius: 4)
         let rows = VStack(alignment: .leading, spacing: 2) {
             ForEach(list.indices, id: \.self) { i in
-                menuRow(list[i])
+                if list[i].heading {
+                    OmpText(list[i].label, size: 11, color: Omp.t3)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+                } else {
+                    menuRow(list[i])
+                }
             }
+            extra
         }
         return VStack(alignment: .leading, spacing: 2) {
             head()
@@ -822,6 +844,7 @@ private struct DialogView: View {
                     if !item.detail.isEmpty { OmpText(item.detail, size: 10.5, color: Omp.t3) }
                 }
                 Spacer(minLength: 0)
+                if item.opens { Icon(.chevronRight, size: 12, color: Omp.t3) }
             }
             .padding(.horizontal, 12)
             .frame(minHeight: 36)
@@ -841,7 +864,7 @@ private struct DialogView: View {
 }
 
 /** A menu row lights up in the accent while pressed. */
-private struct MenuItemStyle: ButtonStyle {
+struct MenuItemStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(configuration.isPressed ? Omp.themeAccent.opacity(0.28) : Color.clear)
