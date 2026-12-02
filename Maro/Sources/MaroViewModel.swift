@@ -889,10 +889,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             return
         }
         s.audioDeclared = 0
-        let now = uptime()
-        if Bitrate.matches(rate.at, playhead: progress.at(now)) {
+        let now = uptime(), playhead = progress.at(now)
+        s.audioRate = Bitrate.remote(shown: s.audioRate, got: rate, playhead: playhead, playing: progress.playing, silentFor: now - remoteRateAt)
+        if Bitrate.matches(rate.at, playhead: playhead) {
             remoteRateAt = now
-            s.audioRate = rate
             if let at = rate.at, at >= 0, at < 86400 {
                 let second = Int(at)
                 var line = Bitrate.padded(s.audioTimeline.isEmpty ? [0] : s.audioTimeline, to: progress.duration)
@@ -900,8 +900,6 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 line[second] = rate.kbps
                 s.audioTimeline = line
             }
-        } else if now - remoteRateAt > 5 {
-            s.audioRate = nil                               // of some other second: a seek not heard of yet
         }
         if s != state { state = s }
     }
@@ -910,6 +908,9 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     private var rateTask: Task<Void, Never>?
     private var rateSender = RateSender()
+    private var rateHold = RateHold()
+    /** The number on screen, with the exact playhead it is of. */
+    private var rateNow: MeasuredRate?
     private var rateSending = false
     /** The server said another device holds the sound (409): quiet until this phone holds it again. */
     private var rateRefused = false
@@ -934,7 +935,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             rateSender = RateSender()
             // Nothing heard of the playing device's bitrate for a while (an
             // older app says it every 15 s): it is not this second's any more.
-            if state.audioRate != nil && progress.playing && uptime() - remoteRateAt > 20 { state.audioRate = nil }
+            // Paused nothing is said, so the wait starts when it plays on.
+            let now = uptime()
+            if !progress.playing { remoteRateAt = now }
+            if state.audioRate != nil && Bitrate.expired(playing: progress.playing, silentFor: now - remoteRateAt) { state.audioRate = nil }
             return
         }
         var line: [Int] = []
@@ -949,6 +953,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             }
             rate = Bitrate.rate(line, at: player.currentPosition)
         }
+        // Over a pause the last number stays, as on every other device.
+        let now = uptime()
+        rate = rateHold.next(now: now, song: state.localTrack == nil ? "" : "\(playTag)", measured: rate,
+                             position: loaded ? phonePlayer?.currentPosition ?? 0 : progress.at(now), playing: state.localPlaying)
+        rateNow = rate
         // The route can change mid-song (a stream carried on from the saved copy).
         if loaded && state.audioRoute != playRoute {
             state.audioRoute = playRoute
@@ -958,7 +967,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         if state.audioTimeline != line { state.audioTimeline = line }
         // On screen it changes with the second, not four times in it.
         if state.audioRate?.kbps != rate?.kbps || state.audioRate?.avg != rate?.avg { state.audioRate = rate }
-        sendRate(state.localPlaying ? rate : nil)
+        sendRate(rate)
     }
 
     private func fileLine(_ file: URL) -> [Int] {
@@ -982,7 +991,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let now = uptime()
         guard !rateRefused, !rateSending, now >= rateRestUntil else { return }
         let audio: Any
-        switch rateSender.next(now: now, song: "\(playTag)", rate: rate) {
+        switch rateSender.next(now: now, song: "\(playTag)", rate: rate, playing: state.localPlaying) {
         case .nothing: return
         case .clear: audio = NSNull()
         case .rate(let r): audio = Bitrate.body(r, videoId: state.audioVideoId)
@@ -994,6 +1003,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             rateSending = false
             if status == 409 {
                 rateRefused = true
+                rateSender = RateSender()
                 ConsoleLog.shared.info("SharedPlayer", "Bitrate not sent: another device holds the sound")
             } else if status != 200 {
                 // Offline, or the server is busy: said again from the start in a moment.
@@ -1003,11 +1013,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
     }
 
-    private var measuredAudio: Any {
-        Bitrate.body(state.localPlaying ? state.audioRate.map { r in
-            MeasuredRate(kbps: r.kbps, avg: r.avg, at: phonePlayer?.currentPosition ?? r.at)
-        } : nil, videoId: state.audioVideoId)
-    }
+    private var measuredAudio: Any { Bitrate.body(rateNow, videoId: state.audioVideoId) }
 
     /** The sound moved here: carry on with the shared queue, at its second. */
     private func takeOver(_ queue: [Track], _ index: Int, _ name: String, _ doc: JSON, _ position: Double, _ playing: Bool) {

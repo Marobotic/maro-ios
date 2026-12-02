@@ -85,7 +85,50 @@ final class BitrateTests: XCTestCase {
         XCTAssertEqual(s.next(now: 2.1, song: "1", rate: r(99, 90)), .rate(r(99, 90)), "a seek goes at once")
         XCTAssertEqual(s.next(now: 2.5, song: "2", rate: r(200, 0)), .clear, "the next song: null first")
         XCTAssertEqual(s.next(now: 2.8, song: "2", rate: r(200, 0.3)), .rate(r(200, 0.3)))
-        XCTAssertEqual(s.next(now: 3.1, song: "2", rate: nil), .clear, "paused")
+        XCTAssertEqual(s.next(now: 3.1, song: "2", rate: nil), .clear, "no song")
+    }
+
+    func testPauseSendsTheLastNumberOnceAndNeverNull() {
+        var s = RateSender()
+        func r(_ kbps: Int, _ at: Double) -> MeasuredRate { MeasuredRate(kbps: kbps, avg: 250, at: at) }
+        XCTAssertEqual(s.next(now: 0, song: "1", rate: r(251, 72)), .rate(r(251, 72)))
+        XCTAssertEqual(s.next(now: 0.4, song: "1", rate: r(251, 72.4), playing: false), .rate(r(251, 72.4)), "the paused playhead's, at once")
+        for t in [0.7, 2, 30, 600] {
+            XCTAssertEqual(s.next(now: t, song: "1", rate: r(251, 72.4), playing: false), .nothing, "kept, not repeated")
+        }
+        XCTAssertEqual(s.next(now: 601, song: "1", rate: r(199, 20), playing: false), .rate(r(199, 20)), "a seek while paused")
+        XCTAssertEqual(s.next(now: 602, song: "1", rate: r(199, 20.1)), .rate(r(199, 20.1)), "plays on")
+        // Said from the start again (a failed send) while paused: the number, no null.
+        var again = RateSender()
+        XCTAssertEqual(again.next(now: 9, song: "1", rate: r(251, 72.4), playing: false), .rate(r(251, 72.4)))
+    }
+
+    func testLastNumberIsHeldOverAPauseButNotIntoTheNextSong() {
+        var h = RateHold()
+        XCTAssertNil(h.next(now: 0, song: "1", measured: nil, position: 0.2, playing: true), "first second not measured")
+        XCTAssertNil(h.next(now: 0, song: "1", measured: nil, position: 0.2, playing: false))
+        let m = MeasuredRate(kbps: 251, avg: 250, at: 72)
+        XCTAssertEqual(h.next(now: 1, song: "1", measured: m, position: 72, playing: true), m)
+        XCTAssertEqual(h.next(now: 500, song: "1", measured: nil, position: 72.4, playing: false), MeasuredRate(kbps: 251, avg: 250, at: 72.4))
+        XCTAssertNotNil(h.next(now: 501, song: "1", measured: nil, position: 73, playing: true))
+        XCTAssertNil(h.next(now: 530, song: "1", measured: nil, position: 100, playing: true), "playing, and nothing measures it")
+        _ = h.next(now: 531, song: "1", measured: m, position: 72, playing: true)
+        XCTAssertNil(h.next(now: 532, song: "2", measured: nil, position: 0, playing: false), "a new song")
+        _ = h.next(now: 533, song: "2", measured: m, position: 72, playing: true)
+        XCTAssertNil(h.next(now: 534, song: "", measured: nil, position: 0, playing: false), "no song")
+    }
+
+    func testRemoteKeepsThePausedNumber() {
+        XCTAssertFalse(Bitrate.expired(playing: false, silentFor: 3600))
+        XCTAssertFalse(Bitrate.expired(playing: true, silentFor: 16))
+        XCTAssertTrue(Bitrate.expired(playing: true, silentFor: 21))
+        let paused = MeasuredRate(kbps: 251, avg: 250, at: 72.4), old = MeasuredRate(kbps: 180, avg: 250, at: 10)
+        // Opened while the other device is paused: its number shows, however long ago it was said.
+        XCTAssertEqual(Bitrate.remote(shown: nil, got: paused, playhead: 72.4, playing: false, silentFor: 3600), paused)
+        XCTAssertNil(Bitrate.remote(shown: old, got: old, playhead: 72.4, playing: false, silentFor: 1), "another second's")
+        XCTAssertEqual(Bitrate.remote(shown: paused, got: old, playhead: 73, playing: true, silentFor: 1), paused)
+        XCTAssertNil(Bitrate.remote(shown: paused, got: old, playhead: 90, playing: true, silentFor: 6))
+        XCTAssertNil(Bitrate.remote(shown: paused, got: nil, playhead: 72.4, playing: false, silentFor: 0), "null clears")
     }
 
     // -- counting ----------------------------------------------------------
