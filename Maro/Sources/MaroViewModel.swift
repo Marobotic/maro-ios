@@ -2550,6 +2550,18 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
     }
 
+    /**
+     * A song's copy or its Song prep pick changed: what is staged of it is the
+     * old one, so it is staged again - a better copy just saved is what plays.
+     */
+    func restage(_ t: Track) {
+        guard let plan = stagePlan, plan.track.sameAs(t) else { return }
+        stagePlan = nil
+        stageTried[plan.key] = nil
+        phonePlayer?.unstage()
+        stageNext()
+    }
+
     // -- the next song, staged behind this one --------------------------------
 
     private struct StagePlan {

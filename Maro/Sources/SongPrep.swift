@@ -261,6 +261,7 @@ extension MaroViewModel {
         localFiles[key] = target
         let song = key == Self.scKey(t.id) ? t : t.with(videoId: key)
         storeSongs(state.songs.filter { !$0.sameAs(t) } + [song])
+        restage(t)
     }
 
     /** The saved list as it now is: on screen, on disk, and what every row's check reads. */
@@ -294,6 +295,7 @@ extension MaroViewModel {
             }
         }
         guard !moved.isEmpty else { return showStatus("Could not remove it", "error") }
+        restage(t)
         for m in moved { SongPrep.shared.setChosen(m.key, nil) }
         let at = state.songs.firstIndex { $0.sameAs(t) }
         let song = at.map { state.songs[$0] }
@@ -378,6 +380,7 @@ extension MaroViewModel {
         if let save { p.save = save }
         prep.setPick(t, p)
         for id in fileKeys(t) { AudioCache.picked[id] = nil }
+        restage(t)
         ConsoleLog.shared.info("Quality", "Song prep: \(t.title) plays at \(p.play.ifEmpty("the Settings quality")), kept at \(p.save.ifEmpty("nothing picked"))", t)
         guard let save, !save.isEmpty else { return }
         let have = prep.answers[SongPrep.key(t)]?.first { $0.id == save }?.have ?? false
