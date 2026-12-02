@@ -34,6 +34,8 @@ final class SampleMeter: @unchecked Sendable {
 
     private let lock = NSLock()
     private var kind = Kind.unknown
+    /** The file's first bytes, until there are enough to know its kind. */
+    private var opening = Data()
     private var runs: [Run] = []
     private var track: Mp4Track?
     /** File offsets known to start a box. */
@@ -69,9 +71,20 @@ final class SampleMeter: @unchecked Sendable {
         guard !data.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
         if kind == .unknown {
-            guard offset == 0 else { return }
-            kind = Self.sniff(data)
+            // AVPlayer's first request is for two bytes: too few to tell by.
+            if offset == 0 { opening = Data() }
+            guard offset == Int64(opening.count) else { return }
+            opening.append(data)
+            guard opening.count >= 12 else { return }
+            kind = Self.sniff(opening)
+            let start = opening
+            opening = Data()
+            return take(start, at: 0)
         }
+        take(data, at: offset)
+    }
+
+    private func take(_ data: Data, at offset: Int64) {
         guard kind == .mp4 || kind == .mp3 else { return }
         let i: Int
         if let k = runs.lastIndex(where: { $0.end == offset }) {

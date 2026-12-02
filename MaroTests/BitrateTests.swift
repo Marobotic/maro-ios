@@ -97,6 +97,13 @@ final class BitrateTests: XCTestCase {
         for (at, chunk) in Self.chunks(mp3, 7001) { m.feed(chunk, at: at) }
         XCTAssertGreaterThanOrEqual(m.line.count, 11)
         for k in m.line { XCTAssertEqual(Double(k), 128, accuracy: 4) }
+        // As AVPlayer asks: two bytes first, then from the start again, or on from there.
+        for next in [0, 2] {
+            let p = SampleMeter()
+            p.feed(mp3.prefix(2), at: 0)
+            p.feed(mp3.subdata(in: next..<mp3.count), at: Int64(next))
+            XCTAssertEqual(p.line, m.line)
+        }
         // Read again, in another order: counted once.
         let before = m.line
         for (at, chunk) in Self.chunks(mp3, 5000).reversed() { m.feed(chunk, at: at) }
