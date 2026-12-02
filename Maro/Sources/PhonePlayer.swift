@@ -139,6 +139,13 @@ enum AudioCache {
         return StreamLoader.shared.asset(url, headers: ["User-Agent": YouTubeDirect.ua])
     }
 
+    /** SoundCloud's own stream, through StreamLoader like the others so its bitrate is measured. */
+    static func soundCloudAsset(_ stream: SoundCloud.Stream) async -> AVURLAsset {
+        let headers = ["User-Agent": SoundCloud.ua]
+        return stream.hls ? await StreamLoader.shared.hlsAsset(stream.url, headers: headers)
+            : StreamLoader.shared.asset(stream.url, headers: headers)
+    }
+
     static func prefetchYouTubeHead(_ url: URL) {
         StreamLoader.shared.prefetch(url, headers: ["User-Agent": YouTubeDirect.ua])
     }
@@ -468,9 +475,30 @@ final class PhonePlayer {
     private var spotifyMs: Double = 0
     private var spotifyAt: Double = 0
     private var spotifyTick: Task<Void, Never>?
-    /** Spotify's per-second bitrate of the song playing: (line, now, file). */
-    var onSpotifyRate: (([Int], Int, Int) -> Void)?
+    /** The rate Spotify names for the file it plays (a label; `measured` has the real one). */
+    var onSpotifyNominal: ((Int) -> Void)?
+    /** Spotify's per-second bitrate of the song playing, as its player counts it. */
     private var spotifyLine: [Int] = []
+
+    /** The song loaded here, as the view model numbered it (0: none). */
+    var songTag: Int { hasMedia ? tag : 0 }
+
+    /** Where the real bitrate of what is loaded here comes from. */
+    enum Measured {
+        /** kbps of each second known so far. */
+        case line([Int])
+        /** A file on this phone, for RateMeter. */
+        case file(URL)
+        /** Nothing sees this one's bytes. */
+        case none
+    }
+
+    var measured: Measured {
+        if spotifyUri != nil { return .line(spotifyLine) }
+        guard let asset = player.currentItem?.asset as? AVURLAsset else { return .none }
+        if asset.url.isFileURL { return .file(asset.url) }
+        return StreamLoader.shared.meter(of: asset).map { .line($0.line) } ?? .none
+    }
 
     func playSpotify(_ uri: String, tag: Int, duration: Double, at ms: Int = 0, play: Bool = true) {
         watchdog?.cancel()
@@ -551,7 +579,7 @@ final class PhonePlayer {
                 if spotifyLine.count <= second { spotifyLine += Array(repeating: 0, count: second - spotifyLine.count + 1) }
                 spotifyLine[second] = kbps
             }
-            onSpotifyRate?(spotifyLine, kbps, nominal)
+            onSpotifyNominal?(nominal)
         case .signedOut(let message):
             if !started {
                 events?.onFailed(tag: tag, notOnServer: true, message: "Spotify sign-in/player refused: \(message)", details: "librespot: signed out \u{B7} \(mine)")
@@ -582,8 +610,8 @@ final class PhonePlayer {
 
     func playFile(_ file: URL, tag: Int, duration: Double, at: Double = 0) { start(AVURLAsset(url: file), tag: tag, duration: duration, at: at) }
 
-    /** A stream straight from the service (SoundCloud's own CDN). */
-    func playURL(_ url: URL, tag: Int, duration: Double, at: Double = 0) { start(AVURLAsset(url: url), tag: tag, duration: duration, at: at) }
+    /** A stream straight from SoundCloud's own CDN (`AudioCache.soundCloudAsset`). */
+    func playAsset(_ asset: AVURLAsset, tag: Int, duration: Double, at: Double = 0) { start(asset, tag: tag, duration: duration, at: at) }
 
     /** YouTube's own CDN wants the same browser the URL was asked for as. */
     func playYouTube(_ url: URL, videoId: String, tag: Int, duration: Double, at: Double = 0, play: Bool = true) {

@@ -269,6 +269,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 await pullAccount()
             }
         }
+        ensureRateTicker()
         startConnectivityWatch()
         network.onChange = { [weak self] old, new in self?.networkChanged(old, new) }
         network.start()
@@ -827,7 +828,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let device = doc.str("device")
         let active = device == deviceId()
         // A gone owner's state is not shown and never pauses this phone.
-        if !active && !otherDeviceHoldsPlayer { return }
+        if !active && !otherDeviceHoldsPlayer {
+            if !isPhone { setSounding("", copy: "", declared: 0, route: "remote") }     // its number goes with it
+            return
+        }
         let wasActive = playerActive
         playerActive = active
         let queue = playerQueue
@@ -853,24 +857,156 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         if active {
             if !wasActive { takeOver(queue, index, name, doc, position, playing) }
         } else {
-            // Another device makes the sound: this phone is its remote, and
-            // shows the bitrate of the copy that device is playing.
-            if let a = doc.obj("audio"), a.bool("measured") || a.str("tier").isEmpty {
-                // The desktop counted it from the audio it decodes itself: its
-                // real number, shown as is - no droplet copy's timeline, which
-                // would be a different file from the one sounding there.
-                setSounding("", copy: "measured", kbps: a.int("kbps"), inTier: nil, route: "remote")
-            } else if let a = doc.obj("audio"), !a.str("videoId").isEmpty {
-                setSounding(a.str("videoId"), copy: a.str("copy"), kbps: a.int("kbps"),
-                            inTier: a["inTier"] as? Bool, route: "remote")
-            } else {
-                // The playing device did not say: nothing, not the last song's number.
-                setSounding("", copy: "", kbps: 0, inTier: nil)
-            }
+            // Another device makes the sound: this phone is its remote.
             if isPhone { setPlaybackMode(.remoteDesktop) }
             phonePlayer?.pause()
             progress = Progress(position: position, duration: track?.duration ?? 0, playing: playing, anchor: uptime())
+            let song = "\(device)|\(index)|\(track?.id ?? "")"
+            if wasActive || song != remoteSong || state.audioRoute != "remote" {
+                remoteSong = song
+                setSounding("", copy: "", declared: 0, route: "remote")
+            }
+            showRemoteAudio(doc.obj("audio"))
         }
+    }
+
+    /** The song (and device) the remote bitrate on screen is of. */
+    private var remoteSong = ""
+    private var remoteRateAt: Double = 0
+
+    /**
+     * The playing device's bitrate, as it measured it: from the shared player,
+     * and once a second from "player.audio". Only a measured number is shown;
+     * without one nothing is, never the last song's or a stored copy's.
+     */
+    private func showRemoteAudio(_ audio: JSON?) {
+        var s = state
+        s.audioVideoId = audio?.str("videoId") ?? ""
+        guard let rate = Bitrate.published(audio) else {
+            s.audioDeclared = audio?.int("kbps") ?? 0       // an older app's label, or nothing
+            s.audioRate = nil
+            if s != state { state = s }
+            return
+        }
+        s.audioDeclared = 0
+        let now = uptime()
+        if Bitrate.matches(rate.at, playhead: progress.at(now)) {
+            remoteRateAt = now
+            s.audioRate = rate
+            if let at = rate.at, at >= 0, at < 86400 {
+                let second = Int(at)
+                var line = Bitrate.padded(s.audioTimeline.isEmpty ? [0] : s.audioTimeline, to: progress.duration)
+                if line.count <= second { line += Array(repeating: 0, count: second - line.count + 1) }
+                line[second] = rate.kbps
+                s.audioTimeline = line
+            }
+        } else if now - remoteRateAt > 5 {
+            s.audioRate = nil                               // of some other second: a seek not heard of yet
+        }
+        if s != state { state = s }
+    }
+
+    // -- this phone's own bitrate -------------------------------------------
+
+    private var rateTask: Task<Void, Never>?
+    private var rateSender = RateSender()
+    private var rateSending = false
+    /** The server said another device holds the sound (409): quiet until this phone holds it again. */
+    private var rateRefused = false
+    private var rateRestUntil: Double = 0
+    /** The saved file playing, as RateMeter counted it. */
+    private var fileRate: (file: URL, tag: Int, line: [Int], triedAt: Double)?
+
+    private func ensureRateTicker() {
+        if rateTask != nil { return }
+        rateTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                await sleep(seconds: 0.25)
+                guard let self else { return }
+                self.rateTick()
+            }
+        }
+    }
+
+    /** The measured bitrate at the playhead, onto the screen and to the other devices. */
+    private func rateTick() {
+        guard isPhone else {
+            rateSender = RateSender()
+            // Nothing heard of the playing device's bitrate for a while (an
+            // older app says it every 15 s): it is not this second's any more.
+            if state.audioRate != nil && progress.playing && uptime() - remoteRateAt > 20 { state.audioRate = nil }
+            return
+        }
+        var line: [Int] = []
+        var rate: MeasuredRate?
+        // Until this song's own sound is loaded, the player still has the last one's.
+        let loaded = phonePlayer.map { $0.songTag == playTag && $0.songTag > 0 } ?? false
+        if loaded, let player = phonePlayer {
+            switch player.measured {
+            case .line(let l): line = l
+            case .file(let f): line = fileLine(f)
+            case .none: break
+            }
+            rate = Bitrate.rate(line, at: player.currentPosition)
+        }
+        // The route can change mid-song (a stream carried on from the saved copy).
+        if loaded && state.audioRoute != playRoute {
+            state.audioRoute = playRoute
+            state.audioDeclared = 0
+        }
+        line = Bitrate.padded(line, to: progress.duration)
+        if state.audioTimeline != line { state.audioTimeline = line }
+        // On screen it changes with the second, not four times in it.
+        if state.audioRate?.kbps != rate?.kbps || state.audioRate?.avg != rate?.avg { state.audioRate = rate }
+        sendRate(state.localPlaying ? rate : nil)
+    }
+
+    private func fileLine(_ file: URL) -> [Int] {
+        if let r = fileRate, r.file == file, r.tag == playTag, !r.line.isEmpty || uptime() - r.triedAt < 5 { return r.line }
+        let tag = playTag
+        fileRate = (file, tag, [], uptime())
+        Task { @MainActor in
+            guard let line = await RateMeter.shared.measure(file: file), tag == playTag, fileRate?.file == file else { return }
+            fileRate = (file, tag, line, uptime())
+            rateTick()
+        }
+        return []
+    }
+
+    /** PUT /player/audio, as RateSender times it, while this phone holds the shared player. */
+    private func sendRate(_ rate: MeasuredRate?) {
+        guard !solo, !jamFollow, state.signedIn, playerActive, playerDoc?.str("device") == deviceId(), !otherDeviceHoldsPlayer else {
+            rateSender = RateSender()
+            return
+        }
+        let now = uptime()
+        guard !rateRefused, !rateSending, now >= rateRestUntil else { return }
+        let audio: Any
+        switch rateSender.next(now: now, song: "\(playTag)", rate: rate) {
+        case .nothing: return
+        case .clear: audio = NSNull()
+        case .rate(let r): audio = Bitrate.body(r, videoId: state.audioVideoId)
+        }
+        rateSending = true
+        let client = client, me = deviceId()
+        Task { @MainActor in
+            let status = await client.putPlayerAudio(audio, device: me)
+            rateSending = false
+            if status == 409 {
+                rateRefused = true
+                ConsoleLog.shared.info("SharedPlayer", "Bitrate not sent: another device holds the sound")
+            } else if status != 200 {
+                // Offline, or the server is busy: said again from the start in a moment.
+                rateRestUntil = uptime() + 5
+                rateSender = RateSender()
+            }
+        }
+    }
+
+    private var measuredAudio: Any {
+        Bitrate.body(state.localPlaying ? state.audioRate.map { r in
+            MeasuredRate(kbps: r.kbps, avg: r.avg, at: phonePlayer?.currentPosition ?? r.at)
+        } : nil, videoId: state.audioVideoId)
     }
 
     /** The sound moved here: carry on with the shared queue, at its second. */
@@ -933,18 +1069,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             "playing": s.localPlaying, "shuffle": s.localShuffle, "repeat": s.localRepeat,
             "volume": s.volume, "position": pos,
         ]
-        if !s.audioVideoId.isEmpty {
-            // Which copy is sounding here, so every other device can show its
-            // live bitrate too.
-            body["audio"] = ["videoId": s.audioVideoId, "copy": s.audioCopy, "kbps": s.audioKbps,
-                             "tier": AudioCache.rung(), "inTier": s.audioInTier.map { $0 as Any } ?? NSNull()]
-        } else if s.audioRoute == "spotify" && s.audioKbps > 0 {
-            // Spotify's player measures it here: that number, as is.
-            body["audio"] = ["videoId": "", "copy": "", "kbps": s.audioKbps, "tier": "", "measured": true]
-        } else {
-            // Nothing measured here: say so, so no device keeps the last song's number.
-            body["audio"] = NSNull()
-        }
+        // What this phone measures of the sound, the same for every route;
+        // null until it has, so no device keeps the last song's number.
+        rateTick()
+        body["audio"] = measuredAudio
         if queueChanged { body["queue"] = s.localQueue.map { $0.toJSON() } }
         playerActive = true
         guard let out = await client.putPlayer(body) else {
@@ -961,6 +1089,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             doc["device"] = deviceId()
             doc["rev"] = out.int("rev")
             playerDoc = doc
+            rateRefused = false
         }
     }
 
@@ -1128,6 +1257,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         case "player":
             let doc = p
             Task { await applyPlayer(doc) }
+            return
+        case "player.audio":
+            // The playing device's bitrate, each second: only from the device that holds the sound.
+            guard !isPhone, !solo, !jamFollow, otherDeviceHoldsPlayer, p.str("device") == playerDoc?.str("device") else { return }
+            showRemoteAudio(p.obj("audio"))
             return
         case "nowPlaying":
             // The shared player says what plays; this is the old way.
@@ -1307,7 +1441,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         watchStart(tag, track)
         saveTask?.cancel()
         progress = Progress(position: 0, duration: track.duration, playing: false, anchor: tapAt)
-        sounding = nil
+        rateTick()                          // the last song's number goes at once
         // "Play on SoundCloud" for this one song, or "Prefer SoundCloud" in
         // Settings. Picked by hand, a full upload by someone else will do and
         // a saved copy is skipped (as on the desktop); the standing setting
@@ -1403,7 +1537,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             playVideoId = ""
             let kbps = Self.fileKbps(file, track.duration)
             pInfo("Source: phone copy \u{2014} the SoundCloud song, loaded ahead", track, "sc", details: "file \(file.lastPathComponent)")
-            setSounding("", copy: "sc:" + track.id, kbps: kbps, inTier: nil, route: "file")
+            setSounding("", copy: "sc:" + track.id, declared: kbps)
             phone.playFile(file, tag: tag, duration: track.duration)
         } else if track.source != "sc", let better = betterThanSaved(videoId, track) {
             // Saved at a lower rate than the quality chosen: the server's copy
@@ -1426,25 +1560,16 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             playVideoId = videoId
             // Played now: the last a limit on songs on disk lets go.
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
-            // A saved song's rate is its size over its length: the file is the
-            // whole song, so that is exactly what is being heard.
+            // Its size over its length: which stored copy it is, not the rate shown.
             let bytes = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.doubleValue ?? 0
             let kbps = track.duration > 1 ? Int(bytes * 8 / track.duration / 1000) : 0
             pInfo("Source: phone copy \u{2014} saved on this phone", track, "jukebox",
                   details: "file \(file.lastPathComponent) \u{B7} \(Omp.fmtBytes(Int64(bytes))) \u{B7} video \(videoId)")
-            // Saved from one of the droplet's copies; the one that measures the
-            // same is the one whose timeline describes it.
+            // Saved from one of the droplet's copies: the one of the same rate.
             var copy = ""
             if let v = AudioCache.variant(videoId), abs(v.kbps - kbps) < 20, v.name.contains(".") { copy = v.name }
-            setSounding(videoId, copy: copy, kbps: kbps, inTier: kbps > 0 ? AudioCache.inTier(kbps) : nil)
+            setSounding(videoId, copy: copy, declared: kbps)
             phone.playFile(file, tag: tag, duration: track.duration)
-            // A saved file is on the phone already: count it now, for free,
-            // when the droplet has no graph of that copy.
-            Task { @MainActor in
-                guard let line = await RateMeter.shared.measure(key: "file:" + file.lastPathComponent, file: file),
-                      tag == playTag, state.audioTimeline.isEmpty else { return }
-                state.audioTimeline = line
-            }
         } else if track.source == "spotify" && Spotify.shared.hasLogin {
             let connecting = !Spotify.shared.ready && uptime() >= spotifyRestUntil
             if spotifyCanStart() {
@@ -1486,19 +1611,18 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                     stream = try await SoundCloud.shared.resolve(track.id)
                 }
                 guard tag == playTag else { return }
+                let asset = await AudioCache.soundCloudAsset(stream)
+                guard tag == playTag else { return }
                 let copy = "sc:" + track.id
                 playVideoId = ""
                 pInfo("Stream: SoundCloud \(stream.hls ? "HLS" : "progressive") \(stream.codec.uppercased()) ~\(stream.kbps) kbps"
                         + (start > 0 ? " from \(at(start))" : ""),
                       fallback ?? track, "sc", details: "sc:\(track.id) \u{B7} host \(stream.url.host ?? "")")
-                sounding = (copy, stream.url, stream.hls)
-                setSounding("", copy: copy, kbps: stream.kbps, inTier: nil, route: "soundcloud")
-                state.audioRoute = "soundcloud"
+                setSounding("", copy: copy, declared: stream.kbps)
                 // SoundCloud's own statement of the length beats whatever the
                 // queue row carried; the player never invents one.
                 let length = stream.duration > 0 ? stream.duration : track.duration
-                phone.playURL(stream.url, tag: tag, duration: length, at: start)
-                if state.statsOpen { measureSounding() }
+                phone.playAsset(asset, tag: tag, duration: length, at: start)
             } catch {
                 guard tag == playTag else { return }
                 log.info("soundcloud \(track.id) not playable here: \(String(describing: error))")
@@ -1531,10 +1655,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 let expires = Date(timeIntervalSince1970: stream.expires).formatted(date: .omitted, time: .shortened)
                 pInfo("Stream: YouTube direct \u{B7} itag \(stream.itag) \u{B7} \(stream.kbps) kbps AAC" + (start > 0 ? " from \(at(start))" : ""),
                       track, "ytm", details: "video \(videoId) \u{B7} address expires \(expires) \u{B7} tied to this network")
-                sounding = (copy, stream.url, false)
-                setSounding(videoId, copy: copy, kbps: stream.kbps, inTier: AudioCache.inTier(stream.kbps), route: "youtube")
+                setSounding(videoId, copy: copy, declared: stream.kbps)
                 phone.playYouTube(stream.url, videoId: videoId, tag: tag, duration: track.duration, at: start, play: play)
-                if state.statsOpen { measureSounding() }
             } catch let gone as YouTubeDirect.Gone {
                 markGone(videoId, gone.reason)
                 guard tag == playTag else { return }
@@ -1676,14 +1798,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         Spotify.shared.start()
         pInfo("Stream: Spotify (librespot) \u{B7} up to 320 kbps" + (start > 0 ? " from \(at(start))" : ""), display ?? track, "spotify",
               details: "spotify:track:\(track.id)")
-        sounding = nil
-        setSounding("", copy: "", kbps: 0, inTier: nil, route: "spotify")
-        state.audioRoute = "spotify"
-        phone.onSpotifyRate = { [weak self] line, kbps, nominal in
-            guard let self, tag == self.playTag else { return }
-            self.state.audioTimeline = line
-            self.state.audioKbps = kbps
-            self.state.audioInTier = nominal > 0 ? nominal >= 320 : nil
+        setSounding("", copy: "", declared: 0)
+        phone.onSpotifyNominal = { [weak self] nominal in
+            guard let self, tag == self.playTag, self.state.audioDeclared != nominal else { return }
+            self.state.audioDeclared = nominal
         }
         phone.playSpotify("spotify:track:" + track.id, tag: tag,
                           duration: track.duration > 0 ? track.duration : (display?.duration ?? 0), at: Int(start * 1000), play: shouldPlay)
@@ -1751,8 +1869,6 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     /** "Play on..." for one press: the service picked for that song. */
     private var oneOffPrefer: [String: String] = [:]
-    /** A stream this phone plays straight from a service, for the meter. */
-    private var sounding: (copy: String, url: URL, hls: Bool)?
 
     /**
      * Play this song from the service picked. Here, SoundCloud plays from
@@ -1770,16 +1886,6 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
         oneOffPrefer[t.id] = service
         playTrack(t)
-    }
-
-    /** Count the stream playing now, once: for the "?" panel's graph. */
-    private func measureSounding() {
-        guard let s = sounding else { return }
-        Task { @MainActor in
-            guard let line = await RateMeter.shared.measure(key: s.copy, stream: s.url, hls: s.hls) else { return }
-            timelines["/" + s.copy] = line
-            if state.audioCopy == s.copy { state.audioTimeline = line }
-        }
     }
 
     /**
@@ -1815,7 +1921,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                     + (playRoute == "warm asset" ? " \u{B7} start from the phone's cache" : "")
                     + (start > 0 ? " from \(at(start))" : ""),
                   state.localTrack, "jukebox", details: "video \(videoId) \u{B7} copy \(copy.isEmpty ? "original" : copy)")
-            setSounding(videoId, copy: copy, kbps: v?.kbps ?? 0, inTier: v?.inTier)
+            setSounding(videoId, copy: copy, declared: v?.kbps ?? 0)
             phone.playStream(videoId, tag: tag, duration: duration, at: start, play: play)
         }
         if AudioCache.variant(videoId) != nil { return go() }
@@ -1834,34 +1940,21 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
     }
 
-    private var timelines: [String: [Int]] = [:]
-
     /**
-     * Say which copy is sounding, and fetch its per-second bitrate from the
-     * droplet once. Called for this phone's own playback and, from the shared
-     * player, for whatever another device is playing.
+     * Say which copy starts sounding, here or (route "remote") on another
+     * device. `declared` is what its service or the server calls its rate: a
+     * label for the stats panel's own row. The bitrate itself is measured
+     * (rateTick, showRemoteAudio) and starts from nothing.
      */
-    private func setSounding(_ videoId: String, copy: String, kbps: Int, inTier: Bool?, route: String? = nil) {
-        let key = videoId + "/" + copy
-        let known = timelines[key] ?? []
-        let how = videoId.isEmpty ? "" : (route ?? playRoute)
-        if state.audioRoute != how { state.audioRoute = how }
-        if state.audioVideoId != videoId || state.audioCopy != copy || state.audioKbps != kbps
-            || state.audioInTier != inTier || state.audioTimeline != known {
-            state.audioVideoId = videoId
-            state.audioCopy = copy
-            state.audioKbps = kbps
-            state.audioInTier = inTier
-            state.audioTimeline = known
-        }
-        if videoId.isEmpty || !known.isEmpty { return }
-        let client = client
-        Task { @MainActor in
-            guard let line = await client.timeline(videoId, copy: copy) else { return }
-            timelines[key] = line
-            if timelines.count > 64 { timelines.removeAll() ; timelines[key] = line }
-            if state.audioVideoId == videoId && state.audioCopy == copy { state.audioTimeline = line }
-        }
+    private func setSounding(_ videoId: String, copy: String, declared: Int, route: String? = nil) {
+        var s = state
+        s.audioRoute = route ?? playRoute
+        s.audioVideoId = videoId
+        s.audioCopy = copy
+        s.audioDeclared = declared
+        s.audioRate = nil
+        s.audioTimeline = []
+        if s != state { state = s }
     }
 
     // -- the playback log (round 2 M.1) ---------------------------------------
@@ -2170,6 +2263,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             if !playing { savePlayheadNow() }
         }
         updateNowPlaying()
+        rateTick()                          // a seek shows and sends its second at once
         if playing && preloadedTag != playTag && progress.duration > 1 && progress.duration - position <= 25 {
             preloadedTag = playTag
             preloadNext()
@@ -2570,9 +2664,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let route: String
         let videoId: String
         let copy: String
-        let kbps: Int
-        let inTier: Bool?
-        let sound: (copy: String, url: URL, hls: Bool)?
+        let declared: Int
         let how: String
         let source: String
         var key: String { "\(index)|\(track.source):\(track.id)" }
@@ -2622,19 +2714,19 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let prefer = state.playbackSource
         if t.source == "spotify" && Spotify.shared.hasLogin { return nil }      // Spotify's own player stages it
         if prefer == "sc" && t.source != "sc" { return nil }                    // a match to search for first
-        func plan(_ route: String, _ vid: String, _ copy: String, _ kbps: Int, _ inTier: Bool?, _ sound: (copy: String, url: URL, hls: Bool)?, _ how: String, _ source: String) -> StagePlan {
-            StagePlan(index: index, track: t, route: route, videoId: vid, copy: copy, kbps: kbps, inTier: inTier, sound: sound, how: how, source: source)
+        func plan(_ route: String, _ vid: String, _ copy: String, _ declared: Int, _ how: String, _ source: String) -> StagePlan {
+            StagePlan(index: index, track: t, route: route, videoId: vid, copy: copy, declared: declared, how: how, source: source)
         }
         if t.source == "sc" {
             if let f = hotFile(Self.scKey(t.id)) {
-                return (AVURLAsset(url: f), plan("file", "", "sc:" + t.id, Self.fileKbps(f, t.duration), nil, nil, "phone copy (loaded ahead)", "sc"))
+                return (AVURLAsset(url: f), plan("file", "", "sc:" + t.id, Self.fileKbps(f, t.duration), "phone copy (loaded ahead)", "sc"))
             }
             guard state.online else { return nil }
             let stream: SoundCloud.Stream
             if let a = scAhead[t.id], a.until > Date().timeIntervalSince1970 { stream = a.stream }
             else if let s = try? await SoundCloud.shared.resolve(t.id) { stream = s; scAhead[t.id] = (s, Date().timeIntervalSince1970 + 300) }
             else { return nil }
-            return (AVURLAsset(url: stream.url), plan("soundcloud", "", "sc:" + t.id, stream.kbps, nil, (("sc:" + t.id), stream.url, stream.hls),
+            return (await AudioCache.soundCloudAsset(stream), plan("soundcloud", "", "sc:" + t.id, stream.kbps,
                                                       "SoundCloud \(stream.hls ? "HLS" : "progressive") ~\(stream.kbps) kbps", "sc"))
         }
         let vid = videoIdOf(t)
@@ -2643,19 +2735,19 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             var copy = ""
             let kbps = Self.fileKbps(f, t.duration)
             if let v = AudioCache.variant(vid), abs(v.kbps - kbps) < 20, v.name.contains(".") { copy = v.name }
-            return (AVURLAsset(url: f), plan("file", vid, copy, kbps, kbps > 0 ? AudioCache.inTier(kbps) : nil, nil, "phone copy", "jukebox"))
+            return (AVURLAsset(url: f), plan("file", vid, copy, kbps, "phone copy", "jukebox"))
         }
         guard state.online else { return nil }
         if serverCached.contains(vid) {
             await AudioCache.lookup([vid])
             let v = AudioCache.variant(vid)
             let copy = (v?.name.contains(".") ?? false) ? v!.name : ""
-            return (AudioCache.asset(vid), plan("stream", vid, copy, v?.kbps ?? 0, v?.inTier, nil,
+            return (AudioCache.asset(vid), plan("stream", vid, copy, v?.kbps ?? 0,
                                                 "server copy" + (v.map { " \u{B7} \($0.kbps) kbps" } ?? ""), "jukebox"))
         }
         guard let stream = try? await YouTubeDirect.shared.audio(vid) else { return nil }
         return (AudioCache.youtubeAsset(vid, url: stream.url),
-                plan("youtube", vid, "yt:" + vid, stream.kbps, AudioCache.inTier(stream.kbps), ("yt:" + vid, stream.url, false),
+                plan("youtube", vid, "yt:" + vid, stream.kbps,
                      "YouTube direct \u{B7} \(stream.kbps) kbps", "ytm"))
     }
 
@@ -2693,11 +2785,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         resumingAt = -1
         playRoute = plan.route
         playVideoId = plan.videoId
-        sounding = plan.sound
         pInfo("Play requested (auto-next) \u{B7} no gap: it was loaded behind the last song \u{B7} \(plan.how)", plan.track, plan.source)
-        setSounding(plan.videoId, copy: plan.copy, kbps: plan.kbps, inTier: plan.inTier, route: plan.route)
-        if plan.route == "soundcloud" { state.audioRoute = "soundcloud" }
-        if state.statsOpen && plan.sound != nil { measureSounding() }
+        setSounding(plan.videoId, copy: plan.copy, declared: plan.declared)
         warm((1...3).compactMap { s.localQueue[safe: plan.index + $0] })
         return tag
     }
@@ -5602,7 +5691,6 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     func toggleStats() {
         state.statsOpen.toggle()
-        if state.statsOpen { measureSounding() }
     }
 
     func toggleSettings() {

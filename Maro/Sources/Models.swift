@@ -320,16 +320,17 @@ struct UiState: Equatable {
     // Settings
     var quality = "normal"
     /**
-     * The copy that is sounding, on whichever device: its video, which stored
-     * copy ("max.m4a"; "" is the original), what it measures on average, and
-     * whether that is the tier chosen. With `audioTimeline` - the droplet's
-     * per-second kbps of that copy - every device shows the live bitrate.
+     * The copy that is sounding, on whichever device: its video and which
+     * stored copy ("max.m4a"; "" is the original).
      */
     var audioVideoId = ""
     var audioCopy = ""
-    var audioKbps = 0
-    var audioInTier: Bool?
+    /** The bitrate, as the device making the sound measures it; nil shows nothing. */
+    var audioRate: MeasuredRate?
+    /** That device's measured kbps per second of the song, 0 where not measured (yet). */
     var audioTimeline: [Int] = []
+    /** What the service or the server says the copy is: a label, for its own stats row only. */
+    var audioDeclared = 0
     /**
      * How the sounding copy reaches the device playing it: "file" (saved on
      * this phone), "warm asset", "stream", "engine", "download", or "remote"

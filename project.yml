@@ -83,6 +83,12 @@ targets:
       - path: Maro/Sources/AppRelease.swift
       # The song menu's qualities, Song prep's rows and Undo in the queue.
       - path: Maro/Sources/MenuLogic.swift
+      # The measured bitrate: counting it, joining HLS so it can be counted, showing and sending it.
+      - path: Maro/Sources/Bitrate.swift
+      - path: Maro/Sources/SampleMeter.swift
+      - path: Maro/Sources/JoinedStream.swift
+      - path: Maro/Sources/RateMeter.swift
+      - path: Maro/Sources/StreamLoader.swift
       - path: MaroTests
     settings:
       base:

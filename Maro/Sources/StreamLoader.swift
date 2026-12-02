@@ -14,6 +14,9 @@ private let slog = RLogger(category: "Stream")
  * songs on screen and next in the queue are fetched ahead with one request
  * each, and the player reads through this loader: what is in the head comes
  * from memory at once, the rest streams from the network behind it.
+ *
+ * Every byte the player gets passes here, so this is also where a stream's
+ * real bitrate is counted (SampleMeter): see `meter(of:)`.
  */
 final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = StreamLoader()
@@ -37,11 +40,35 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     private var missing: Set<String> = []
     private var waiting: [String] = []
 
+    /** One asset's own share: what it was served, and the pieces it is joined from (HLS). */
+    private final class Feed {
+        let meter = SampleMeter()
+        let joined: JoinedStream?
+        let head: Head?
+        init(joined: JoinedStream? = nil, head: Head? = nil) {
+            self.joined = joined
+            self.head = head
+        }
+    }
+    /** By the asset's number; each Feed lives as long as its asset. */
+    private let feeds = NSMapTable<NSString, Feed>.strongToWeakObjects()
+    private static var feedKey: UInt8 = 0
+
+    private let config: URLSessionConfiguration
+    /** For heads, playlists and sizes; the player's own requests use `session`. */
+    private let plain: URLSession
+
+    /** `configuration` is for tests, which answer the requests themselves. */
+    init(configuration: URLSessionConfiguration? = nil) {
+        config = configuration ?? .default
+        plain = configuration.map { URLSession(configuration: $0) } ?? .shared
+        super.init()
+    }
+
     private lazy var session: URLSession = {
         let ops = OperationQueue()
         ops.underlyingQueue = queue
         ops.maxConcurrentOperationCount = 1
-        let config = URLSessionConfiguration.default
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
         return URLSession(configuration: config, delegate: self, delegateQueue: ops)
@@ -51,17 +78,93 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
 
     /** An asset that plays `url` through the head kept here. */
     func asset(_ url: URL, headers: [String: String]) -> AVURLAsset {
-        let key = url.absoluteString
+        asset(url, headers: headers, feed: Feed())
+    }
+
+    private func asset(_ url: URL, headers: [String: String], feed: Feed) -> AVURLAsset {
+        let key = url.absoluteString, id = UUID().uuidString
         lock.lock()
         sources[key] = Source(url: url, headers: headers)
+        feeds.setObject(feed, forKey: id as NSString)
         lock.unlock()
         var c = URLComponents()
         c.scheme = Self.scheme
         c.host = "stream"
-        c.queryItems = [URLQueryItem(name: "u", value: key)]
+        c.queryItems = [URLQueryItem(name: "u", value: key), URLQueryItem(name: "n", value: id)]
         let asset = AVURLAsset(url: c.url!)
+        objc_setAssociatedObject(asset, &Self.feedKey, feed, .OBJC_ASSOCIATION_RETAIN)
         asset.resourceLoader.setDelegate(self, queue: queue)
         return asset
+    }
+
+    /** What `asset` was measured to be so far; nil for one that does not play through here. */
+    func meter(of asset: AVAsset) -> SampleMeter? {
+        (objc_getAssociatedObject(asset, &Self.feedKey) as? Feed)?.meter
+    }
+
+    /**
+     * An HLS song as one joined file (JoinedStream), so its bytes pass here
+     * too. The playlist, the init segment, the first piece and each piece's
+     * size are asked for first (about two round trips). A playlist that cannot
+     * be joined plays as plain HLS, and no bitrate is shown for it.
+     */
+    func hlsAsset(_ playlist: URL, headers: [String: String]) async -> AVURLAsset {
+        do {
+            let (joined, first) = try await withThrowingTaskGroup(of: (JoinedStream, Data).self) { group in
+                group.addTask { try await self.join(playlist, headers) }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 4_000_000_000)
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                return try await group.next()!
+            }
+            let head = Head(data: joined.lead + first, total: joined.total)
+            return asset(playlist, headers: headers, feed: Feed(joined: joined, head: head))
+        } catch {
+            ConsoleLog.shared.log("StreamLoader", "HLS plays unmeasured, its pieces could not be joined: \(error.localizedDescription)")
+            return AVURLAsset(url: playlist)
+        }
+    }
+
+    private func join(_ url: URL, _ headers: [String: String]) async throws -> (JoinedStream, Data) {
+        let text = String(decoding: try await get(url, headers).0, as: UTF8.self)
+        guard let list = JoinedStream.parse(text, base: url) else { throw URLError(.cannotParseResponse) }
+        async let initial = list.map == nil ? Data() : get(list.map!, headers).0
+        async let opening = get(list.pieces[0].url, headers).0
+        var sizes = [Int64](repeating: 0, count: list.pieces.count)
+        try await withThrowingTaskGroup(of: (Int, Int64).self) { group in
+            for i in list.pieces.indices.dropFirst() {
+                let piece = list.pieces[i].url
+                group.addTask {
+                    // One byte, for the answer's "bytes 0-0/<size>".
+                    let (_, http) = try await self.get(piece, headers, range: "bytes=0-0")
+                    guard http.statusCode == 206, let size = Self.total(http) else { throw URLError(.badServerResponse) }
+                    return (i, size)
+                }
+            }
+            for try await (i, size) in group { sizes[i] = size }
+        }
+        let first = try await opening
+        sizes[0] = Int64(first.count)
+        guard let joined = JoinedStream(playlist: list, initSegment: try await initial, sizes: sizes, first: first) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return (joined, first)
+    }
+
+    private func get(_ url: URL, _ headers: [String: String], range: String? = nil) async throws -> (Data, HTTPURLResponse) {
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let range { req.setValue(range, forHTTPHeaderField: "Range") }
+        let (data, resp) = try await plain.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+        return (data, http)
+    }
+
+    /** The whole file's size, from a ranged answer. */
+    private static func total(_ http: HTTPURLResponse) -> Int64? {
+        http.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int64($0) }
     }
 
     /** Whether the start of `url` is on the phone. */
@@ -113,7 +216,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         var req = URLRequest(url: src.url, timeoutInterval: 15)
         for (k, v) in src.headers { req.setValue(v, forHTTPHeaderField: k) }
         req.setValue("bytes=0-\(Self.headBytes - 1)", forHTTPHeaderField: "Range")
-        let task = URLSession.shared.dataTask(with: req) { data, response, error in
+        let task = plain.dataTask(with: req) { data, response, error in
             var head: Head?
             if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
                 ConsoleLog.shared.log("StreamLoader", "GET \(src.url.path) HTTP \(http.statusCode)")
@@ -151,15 +254,28 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     private struct Pending {
         let request: AVAssetResourceLoadingRequest
         let end: Int64
+        let key: String
+        let feed: Feed?
+        /** Where this answer starts in the file. */
+        let from: Int64
     }
     private var pending: [Int: Pending] = [:]   // URLSession task id -> request (queue only)
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         guard let url = loadingRequest.request.url,
-              let key = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "u" })?.value
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let key = items.first(where: { $0.name == "u" })?.value
         else { return false }
-        lock.lock(); let had = heads[key] != nil; lock.unlock()
+        let id = items.first { $0.name == "n" }?.value ?? ""
+        lock.lock()
+        let had = heads[key] != nil
+        let feed = feeds.object(forKey: id as NSString)
+        lock.unlock()
+        if let head = feed?.head {
+            serve(loadingRequest, key: key, head: head, feed: feed)
+            return true
+        }
         let asked = Date()
         fetchHead(key) { head in
             if loadingRequest.contentInformationRequest != nil {
@@ -172,15 +288,15 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
                                                            userInfo: [NSLocalizedDescriptionKey: gone ? "404 not on the server" : "The stream did not start"]))
                 return
             }
-            self.serve(loadingRequest, key: key, head: head)
+            self.serve(loadingRequest, key: key, head: head, feed: feed)
         }
         return true
     }
 
-    private func serve(_ loading: AVAssetResourceLoadingRequest, key: String, head: Head) {
+    private func serve(_ loading: AVAssetResourceLoadingRequest, key: String, head: Head, feed: Feed?) {
         if loading.isCancelled { return }
         if let info = loading.contentInformationRequest {
-            info.contentType = AVFileType.m4a.rawValue
+            info.contentType = (SampleMeter.isMp3(head.data) ? AVFileType.mp3 : .m4a).rawValue
             info.contentLength = head.total
             info.isByteRangeAccessSupported = true
         }
@@ -189,20 +305,34 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         let end = data.requestsAllDataToEndOfResource ? head.total : min(head.total, data.requestedOffset + Int64(data.requestedLength))
         if start < Int64(head.data.count) {
             let upTo = min(end, Int64(head.data.count))
-            data.respond(with: head.data.subdata(in: Int(start)..<Int(upTo)))
+            let bytes = head.data.subdata(in: Int(start)..<Int(upTo))
+            feed?.meter.feed(bytes, at: start)
+            data.respond(with: bytes)
         }
+        fetchOn(loading, data, end: end, key: key, feed: feed)
+    }
+
+    /** The bytes after what `loading` has, from the network: all of them, or the next piece's of a joined stream. */
+    private func fetchOn(_ loading: AVAssetResourceLoadingRequest, _ data: AVAssetResourceLoadingDataRequest, end: Int64, key: String, feed: Feed?) {
         let from = data.currentOffset
         if from >= end { loading.finishLoading(); return }
         lock.lock()
         let src = sources[key]
         lock.unlock()
         guard let src else { loading.finishLoading(with: URLError(.cannotLoadFromNetwork)); return }
-        var req = URLRequest(url: src.url, timeoutInterval: 20)
+        var url = src.url, first = from, last = end - 1
+        if let joined = feed?.joined {
+            guard let part = joined.part(at: from) else { loading.finishLoading(with: URLError(.cannotLoadFromNetwork)); return }
+            url = part.url
+            first = from - part.start
+            last = min(end, part.start + part.size) - part.start - 1
+        }
+        var req = URLRequest(url: url, timeoutInterval: 20)
         for (k, v) in src.headers { req.setValue(v, forHTTPHeaderField: k) }
-        req.setValue("bytes=\(from)-\(end - 1)", forHTTPHeaderField: "Range")
+        req.setValue("bytes=\(first)-\(last)", forHTTPHeaderField: "Range")
         let task = session.dataTask(with: req)
         task.priority = URLSessionTask.highPriority
-        pending[task.taskIdentifier] = Pending(request: loading, end: end)
+        pending[task.taskIdentifier] = Pending(request: loading, end: end, key: key, feed: feed, from: from)
         task.resume()
     }
 
@@ -216,13 +346,20 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard let p = pending[dataTask.taskIdentifier] else { return dataTask.cancel() }
         if p.request.isCancelled { pending.removeValue(forKey: dataTask.taskIdentifier); return dataTask.cancel() }
-        p.request.dataRequest?.respond(with: data)
+        guard let asked = p.request.dataRequest else { return }
+        p.feed?.meter.feed(data, at: asked.currentOffset)
+        asked.respond(with: data)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
             ConsoleLog.shared.log("StreamLoader", "GET \(response.url?.path ?? "stream") HTTP \(http.statusCode)")
+            // An error page is not audio: neither the player nor the meter gets it.
+            return completionHandler(.cancel)
+        }
+        if let p = pending[dataTask.taskIdentifier], p.feed?.joined != nil, (response as? HTTPURLResponse)?.statusCode != 206 {
+            return completionHandler(.cancel)   // a whole piece where part of one was asked for
         }
         completionHandler(.allow)
     }
@@ -232,6 +369,8 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         if let error {
             ConsoleLog.shared.log("StreamLoader", "stream request failed: \(error.localizedDescription)")
             p.request.finishLoading(with: error)
+        } else if let data = p.request.dataRequest, p.feed?.joined != nil, data.currentOffset > p.from {
+            fetchOn(p.request, data, end: p.end, key: p.key, feed: p.feed)      // the next piece
         } else {
             p.request.finishLoading()
         }

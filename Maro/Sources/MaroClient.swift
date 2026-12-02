@@ -319,14 +319,6 @@ final class MaroClient: @unchecked Sendable {
         return out
     }
 
-    /** The droplet's per-second kbps of one stored copy, or nil. */
-    func timeline(_ videoId: String, copy: String) async -> [Int]? {
-        let q = copy.isEmpty ? "" : "?f=" + Self.escape(copy)
-        guard let resp = try? await call("GET", "/audio/" + Self.escape(videoId) + "/timeline" + q, timeout: 20),
-              let arr = resp.arr("kbps") else { return nil }
-        return arr.map { ($0 as? NSNumber)?.intValue ?? 0 }
-    }
-
     func trackMap() async -> TrackMap? {
         guard let resp = try? await call("GET", "/map", timeout: 15), let map = resp.obj("map") else { return nil }
         var out: [String: String] = [:]
@@ -584,6 +576,20 @@ final class MaroClient: @unchecked Sendable {
             ConsoleLog.shared.log("SharedPlayer", "PUT /player failed")
         }
         return result
+    }
+
+    /**
+     * The bitrate measured here, once a second while this phone plays (`audio`
+     * is Bitrate.body). The answer's status: 409 when another device holds the
+     * sound, 0 when there was none. Not logged: it would be a line a second.
+     */
+    func putPlayerAudio(_ audio: Any, device: String) async -> Int {
+        var req = request(Self.base + "/player/audio", method: "PUT", timeout: 5)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = JSONText.data(["device": device, "audio": audio] as JSON)
+        guard let (_, resp) = try? await http.data(for: req) else { return 0 }
+        checkRejected(req, resp)
+        return (resp as? HTTPURLResponse)?.statusCode ?? 0
     }
 
     /** Move the sound to `device`; the new shared player, or nil. */

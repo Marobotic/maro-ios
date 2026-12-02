@@ -156,25 +156,17 @@ private struct MiniPlayer: View {
 }
 
 /**
- * The bitrate of what is sounding, at this second of the song, on whichever
- * device is playing it: the droplet's per-second kbps of that exact copy, read
- * at the playhead. Before the timeline arrives it is the copy's average.
+ * The bitrate of what is sounding, at this second of the song, as the device
+ * making the sound measured it (UiState.audioRate); nothing until it has.
  * Coloured by how high it is (Omp.kbpsColor), the same scale everywhere.
  */
 struct LiveBitrate: View {
     let state: UiState
-    @ObservedObject var vm: MaroViewModel
     let separator: Bool
 
     var body: some View {
-        let progress = vm.progress
-        TimelineView(.periodic(from: .now, by: progress.playing ? 0.5 : 3600)) { _ in
-            let second = Int(progress.at(uptime()))
-            let live = second >= 0 && second < state.audioTimeline.count ? state.audioTimeline[second] : 0
-            let kbps = live > 0 ? live : state.audioKbps
-            if kbps > 0 {
-                OmpText((separator ? "  ·  " : "") + "\(kbps) kbps", size: 10, color: Omp.kbpsColor(kbps))
-            }
+        if let kbps = state.audioRate?.kbps {
+            OmpText((separator ? "  ·  " : "") + "\(kbps) kbps", size: 10, color: Omp.kbpsColor(kbps))
         }
     }
 }
@@ -226,7 +218,7 @@ private struct FullPlayer: View {
                                     .contentShape(Rectangle())
                                     .onTapGesture { vm.openAlbum(of: track) }
                             }
-                            LiveBitrate(state: state, vm: vm, separator: !track.album.isEmpty)
+                            LiveBitrate(state: state, separator: !track.album.isEmpty)
                         }
                     }
                 }

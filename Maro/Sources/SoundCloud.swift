@@ -31,7 +31,7 @@ actor SoundCloud {
     private static let api = "https://api-v2.soundcloud.com"
     // A desktop browser's name: a phone's is sent to m.soundcloud.com, whose
     // page carries no client id at all.
-    private static let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    static let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private static let idKey = "soundcloudClientId"
 
     private var clientId = UserDefaults.standard.string(forKey: idKey) ?? ""

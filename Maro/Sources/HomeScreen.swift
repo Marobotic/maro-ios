@@ -480,7 +480,7 @@ func serviceColor(_ service: String) -> Color {
 
 /**
  * The "i" panel: the service really playing, the hop when the song is from
- * another one, how the audio arrives, the copy's per-second bitrate as a graph
+ * another one, how the audio arrives, the measured per-second bitrate as a graph
  * with the playhead, and the numbers behind it.
  */
 private struct StatsPanel: View {
@@ -499,13 +499,8 @@ private struct StatsPanel: View {
 
     private func rows(second: Int, duration: Double) -> [(String, String)] {
         let track = state.track
-        let line = state.audioTimeline.filter { $0 > 0 }
-        let live: Int = {
-            if second >= 0 && second < state.audioTimeline.count, state.audioTimeline[second] > 0 {
-                return state.audioTimeline[second]
-            }
-            return state.audioKbps
-        }()
+        // What was heard so far, as the average is.
+        let line = state.audioTimeline.prefix(max(0, second) + 1).filter { $0 > 0 }
         var out: [(String, String)] = []
         if let track {
             out.append(("Song", track.title + (track.artist.isEmpty ? "" : " — " + track.artist)))
@@ -529,15 +524,21 @@ private struct StatsPanel: View {
         default: delivery = "—"
         }
         out.append(("Delivery", delivery))
-        if !state.audioCopy.hasPrefix("sc:") && !state.audioCopy.hasPrefix("yt:") {
+        if state.audioRoute != "remote" && !state.audioCopy.hasPrefix("sc:") && !state.audioCopy.hasPrefix("yt:") {
             out.append(("Copy", state.audioCopy.isEmpty ? (state.audioVideoId.isEmpty ? "—" : "original") : state.audioCopy))
         }
-        out.append(("Bitrate now", live > 0 ? "\(live) kbps" : "—"))
-        if !line.isEmpty {
-            let avg = Int((Double(line.reduce(0, +)) / Double(line.count)).rounded())
-            out.append(("Avg / low / peak", "\(avg) / \(line.min() ?? 0) / \(line.max() ?? 0) kbps"))
+        out.append(("Bitrate now", state.audioRate.map { "\($0.kbps) kbps" } ?? "—"))
+        if let avg = state.audioRate?.avg {
+            out.append(("Avg / low / peak", "\(avg) / \(line.min() ?? avg) / \(line.max() ?? avg) kbps"))
         }
-        let tier = state.audioInTier == true ? " · at it" : state.audioInTier == false ? " · below it" : ""
+        if state.audioDeclared > 0 {
+            out.append(("Service says", "\(state.audioDeclared) kbps (not measured)"))
+        }
+        var tier = ""
+        if let avg = state.audioRate?.avg, ["file", "stream", "warm asset", "engine", "download", "youtube"].contains(state.audioRoute),
+           !state.audioCopy.hasPrefix("sc:") {
+            tier = AudioCache.inTier(avg) ? " · at it" : " · not at it"
+        }
         out.append(("Quality", "asked for " + state.quality + tier))
         out.append(("Position", Omp.fmtTime(Double(second)) + " / " + Omp.fmtTime(duration)))
         out.append(("This device", state.deviceName.isEmpty ? "—" : state.deviceName))
@@ -601,7 +602,7 @@ private struct StatsPanel: View {
 }
 
 /**
- * Per-second kbps of the copy sounding: each bar that second's rate in its
+ * Measured per-second kbps of what is sounding: each bar that second's rate in its
  * colour (Omp.kbpsColor), bright up to the playhead. Numbers on both axes, the
  * tier chosen dashed and labelled, and the playhead says where it is and how
  * fast the audio is there.
