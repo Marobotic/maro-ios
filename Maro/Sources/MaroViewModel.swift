@@ -840,7 +840,12 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         } else {
             // Another device makes the sound: this phone is its remote, and
             // shows the bitrate of the copy that device is playing.
-            if let a = doc.obj("audio"), !a.str("videoId").isEmpty {
+            if let a = doc.obj("audio"), a.bool("measured") || a.str("tier").isEmpty {
+                // The desktop counted it from the audio it decodes itself: its
+                // real number, shown as is - no droplet copy's timeline, which
+                // would be a different file from the one sounding there.
+                setSounding("", copy: "measured", kbps: a.int("kbps"), inTier: nil, route: "remote")
+            } else if let a = doc.obj("audio"), !a.str("videoId").isEmpty {
                 setSounding(a.str("videoId"), copy: a.str("copy"), kbps: a.int("kbps"),
                             inTier: a["inTier"] as? Bool, route: "remote")
             } else {
@@ -918,6 +923,12 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             // live bitrate too.
             body["audio"] = ["videoId": s.audioVideoId, "copy": s.audioCopy, "kbps": s.audioKbps,
                              "tier": AudioCache.rung(), "inTier": s.audioInTier.map { $0 as Any } ?? NSNull()]
+        } else if s.audioRoute == "spotify" && s.audioKbps > 0 {
+            // Spotify's player measures it here: that number, as is.
+            body["audio"] = ["videoId": "", "copy": "", "kbps": s.audioKbps, "tier": "", "measured": true]
+        } else {
+            // Nothing measured here: say so, so no device keeps the last song's number.
+            body["audio"] = NSNull()
         }
         if queueChanged { body["queue"] = s.localQueue.map { $0.toJSON() } }
         playerActive = true
