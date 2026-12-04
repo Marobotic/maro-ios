@@ -178,6 +178,8 @@ struct HomeScreen: View {
                 }
             }
             .animation(.easeOut(duration: 0.2), value: state.statsOpen)
+            // Profiles: full pages over everything (Back or Esc goes down one).
+            .overlay { ProfileLayer(profiles: vm.profiles, vm: vm) }
         }
         .environment(\.presentDialog, { dialog = $0 })
         .environment(\.openJam, { withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.5)) { jamOpen = true } })
@@ -300,6 +302,8 @@ private struct Strip: View {
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 4) {
+                // Your picture: your profile page.
+                if state.signedIn { MyPictureButton(profiles: vm.profiles, email: state.email) }
                 StripButton(glyph: .info, on: state.statsOpen) { vm.toggleStats() }
                 // Friends and jams (the desktop's phone-width people button).
                 PeopleButton(vm: vm, together: vm.together)

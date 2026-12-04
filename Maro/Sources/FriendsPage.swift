@@ -6,7 +6,7 @@ import UIKit
  * card while in one (everyone in it: picture, name, device, Guest or Host); a
  * Waiting section only when someone asked or invited; then the friends, one a
  * line with their picture, what they play and one button - Join when they can
- * be joined, else Invite. Every person leads with the same round picture:
+ * be joined, else Invite. Every person leads with the same square picture:
  * their account's, a link guest's drawing, or their initials. Swipe a friend
  * (or hold it) to remove them. Pull down to reload. A full page like
  * Settings: Back or Esc returns.
@@ -53,6 +53,9 @@ struct FriendsPage: View {
         }
     }
 
+    /** A tap on a person: their profile page, over this one. */
+    private func openProfile(_ p: Person) { vm.profiles.open(p.id) }
+
     private func submit() {
         if let code = together.preview?.code {
             Task { await together.join(code) }
@@ -80,7 +83,7 @@ struct FriendsPage: View {
                 .padding(.vertical, 8).row()
         }
         ForEach(together.results) { p in
-            PersonLine(name: p.person.name, sub: p.person.username.isEmpty ? "" : "@" + p.person.username, person: p.person) {
+            PersonLine(name: p.person.name, sub: p.person.username.isEmpty ? "" : "@" + p.person.username, person: p.person, onOpen: openProfile) {
                 switch p.relation {
                 case "friend": OmpText("Friends", size: Omp.TypeSize.secondary, color: Omp.t3)
                 case "requested": MButton("Requested", kind: .ghost, enabled: false) {}
@@ -101,14 +104,14 @@ struct FriendsPage: View {
             FriendsHead(label: "Waiting").row(top: 14)
             ForEach(together.invites) { inv in
                 let whose = inv.host.id.isEmpty || inv.host.id == inv.from.id ? "their jam" : "\(inv.host.name)'s jam"
-                PersonLine(name: inv.from.name, sub: "Invited you to \(whose)", song: inv.track, person: inv.from) {
+                PersonLine(name: inv.from.name, sub: "Invited you to \(whose)", song: inv.track, person: inv.from, onOpen: openProfile) {
                     MButton("Join", kind: .primary, enabled: !together.isBusy("j:" + inv.code)) { Task { await together.join(inv.code) } }
                     MButton("Decline", kind: .ghost) { Task { await together.declineInvite(inv) } }
                 }
                 .row()
             }
             ForEach(together.incoming) { p in
-                PersonLine(name: p.name, sub: "Wants to be friends", person: p) {
+                PersonLine(name: p.name, sub: "Wants to be friends", person: p, onOpen: openProfile) {
                     MButton("Accept", kind: .primary, enabled: !together.isBusy("a:" + p.id)) { Task { await together.accept(p) } }
                     MButton("Decline", kind: .ghost) { Task { await together.decline(p) } }
                 }
@@ -124,7 +127,7 @@ struct FriendsPage: View {
             FriendsHead(label: "Friends").row(top: 14)
             ForEach(together.friends) { f in
                 let inJam = together.jam?.members.contains(where: { $0.id == f.id }) ?? false
-                PersonLine(name: f.person.name, sub: "", song: f.track, live: f.playing, person: f.person) {
+                PersonLine(name: f.person.name, sub: "", song: f.track, live: f.playing, person: f.person, onOpen: openProfile) {
                     if inJam {
                         OmpText("In your jam", size: Omp.TypeSize.secondary, color: Omp.t3)
                     } else if f.joinable && f.jamCode != together.jam?.id {
@@ -229,6 +232,7 @@ private struct JamCard: View {
         VStack(spacing: 0) {
             ForEach(ordered) { (m: Jam.Member) in
                 MemberRow(member: m, me: m.id == jam.me)
+                    .onTapGesture { if !m.guest && !m.person.id.isEmpty { together.vm?.profiles.open(m.person.id) } }
                     .onLongPressGesture { longPress(m) }
             }
         }
@@ -293,6 +297,8 @@ private struct PersonLine<Buttons: View>: View {
     var song: Track? = nil
     var live = false
     var person: Person? = nil
+    /** A tap on the line (not its buttons): their profile. */
+    var onOpen: ((Person) -> Void)? = nil
     @ViewBuilder let buttons: () -> Buttons
 
     var body: some View {
@@ -315,6 +321,9 @@ private struct PersonLine<Buttons: View>: View {
         .background(Omp.row)
         .overlay(Rectangle().strokeBorder(Omp.line, lineWidth: 1))
         .contentShape(Rectangle())
+        .onTapGesture {
+            if let person, !person.id.isEmpty { onOpen?(person) }
+        }
     }
 }
 
@@ -376,7 +385,7 @@ private struct SquareTag: View {
 }
 
 /**
- * A round picture, `size` across: the account's (or a link guest's drawing),
+ * A square picture (corners square, as everywhere), `size` across: the account's (or a link guest's drawing),
  * the server's copy made at that size and drawn 1:1, or the name's letters on
  * a tint picked by their id.
  */
@@ -384,7 +393,7 @@ struct Pfp: View {
     let person: Person
     var size: CGFloat = 32
     @Environment(\.displayScale) private var displayScale
-    @State private var image: UIImage?
+    @State private var image: UIImage? = nil
 
     private static let tints: [Color] = [Color(hex: 0x7D3B3B), Color(hex: 0x3B5A7D), Color(hex: 0x3B7D5E),
                                          Color(hex: 0x6C4A80), Color(hex: 0x7D653B), Color(hex: 0x4A4A7D)]
@@ -397,11 +406,11 @@ struct Pfp: View {
             if let image {
                 Image(uiImage: image).resizable().interpolation(.high).frame(width: size, height: size)
             } else {
-                OmpText(PfpURL.initials(person.name.ifBlank(person.username)), size: Omp.TypeSize.body, color: Omp.foreground, bold: true)
+                OmpText(PfpURL.initials(person.name.ifBlank(person.username)), size: letters, color: Omp.foreground, bold: true)
             }
         }
         .frame(width: size, height: size)
-        .clipShape(Circle())
+        .clipped()
         .task(id: url) {
             guard !url.isEmpty else { image = nil; return }
             let key = ArtLoader.shared.key(artKey: "", artUrl: url, px: px)
@@ -412,6 +421,13 @@ struct Pfp: View {
                 if Task.isCancelled { return }
             }
         }
+    }
+
+    /** The letters' type step for the picture's size: the top bar's small one, rows, a profile's header. */
+    private var letters: CGFloat {
+        if size >= 48 { return Omp.TypeSize.heading }
+        if size < 28 { return Omp.TypeSize.meta }
+        return Omp.TypeSize.body
     }
 
     private static func tint(_ p: Person) -> Color {

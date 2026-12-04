@@ -157,7 +157,7 @@ final class Together: ObservableObject {
     var guest: Bool { jam.map { !$0.youHost } ?? false }
 
     /** A person's id is the sha256 of their lowercased email. */
-    private var me: String {
+    var me: String {
         let email = (client.email ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         return SHA256.hash(data: Data(email.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -426,6 +426,8 @@ final class Together: ObservableObject {
     func signedIn() async {
         await sync()
         await refresh()
+        // This account's own picture and name for the top bar.
+        await vm?.profiles.loadMe()
         if !pendingCode.isEmpty {
             let code = pendingCode
             pendingCode = ""
@@ -448,6 +450,46 @@ final class Together: ObservableObject {
         invited = []
         banner = nil
         preview = nil
+        vm?.profiles.reset()
+    }
+
+    /**
+     * A person's new name or picture (profile.updated, or this account's own
+     * edit), changed in place wherever they show: friends, requests, invites,
+     * search answers and the jam.
+     */
+    func updatePerson(_ p: Person) {
+        guard !p.id.isEmpty else { return }
+        func fix(_ q: Person) -> Person {
+            guard q.id == p.id else { return q }
+            var n = q
+            n.name = p.name
+            n.username = p.username
+            n.avatar = p.avatar
+            return n
+        }
+        let f = friends.map { (o: Friend) -> Friend in var x = o; x.person = fix(x.person); return x }
+        if f != friends { friends = f }
+        let inc = incoming.map(fix)
+        if inc != incoming { incoming = inc }
+        let out = outgoing.map(fix)
+        if out != outgoing { outgoing = out }
+        let inv = invites.map { (o: JamInvite) -> JamInvite in var x = o; x.from = fix(x.from); x.host = fix(x.host); return x }
+        if inv != invites { invites = inv }
+        let res = results.map { (o: FoundPerson) -> FoundPerson in var x = o; x.person = fix(x.person); return x }
+        if res != results { results = res }
+        if let b = banner {
+            var x = b
+            x.from = fix(x.from)
+            x.host = fix(x.host)
+            if x != b { banner = x }
+        }
+        if let j = jam {
+            var x = j
+            x.host = fix(x.host)
+            x.members = x.members.map { (o: Jam.Member) -> Jam.Member in var m = o; m.person = fix(m.person); return m }
+            if x != j { jam = x }
+        }
     }
 
     /** The relay's "jam" and "social" messages. */
@@ -469,6 +511,12 @@ final class Together: ObservableObject {
             if let inv = p.obj("invite") { banner = JamInvite.from(inv) }
         case "jam.joined":
             say("\(Person.from(p.obj("who")).name) joined your jam")
+        case "profile.updated":
+            // Changed in place, nothing read again (plans/profiles.md, "Live updates").
+            let who = Person.from(p.obj("person"))
+            updatePerson(who)
+            vm?.profiles.updated(who)
+            return
         default:
             break
         }

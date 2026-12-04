@@ -84,7 +84,8 @@ struct SettingsPage: View {
                               onSignOut: {
                                   present(.confirm(message: "Sign out of Jukebox on this phone? Your other devices stay signed in.", confirm: "Sign out") { vm.signOutMaro() })
                               },
-                              onPurge: { purgeAndSignIn("maro", "Jukebox") })
+                              onPurge: { purgeAndSignIn("maro", "Jukebox") },
+                              onProfile: { vm.profiles.openMine() })
             service("ytm", "YouTube Music", slot: ServiceSessions.ytm, who: YtmDevice.shared.account)
             service("spotify", "Spotify", slot: ServiceSessions.librespot, who: Spotify.shared.user)
             service("sc", "SoundCloud", slot: ServiceSessions.soundcloud,
@@ -633,6 +634,8 @@ private struct ServiceAccountRow: View {
     let onSignIn: (() -> Void)?
     let onSignOut: () -> Void
     let onPurge: (() -> Void)?
+    /** Jukebox's own row: Profile next to Sign out. */
+    var onProfile: (() -> Void)? = nil
 
     var body: some View {
         let state = health?.state ?? (on ? "checking" : "off")
@@ -670,6 +673,7 @@ private struct ServiceAccountRow: View {
             if state == "no", let onPurge {
                 AccountButton(label: "Sign in again", primary: true, action: onPurge)
             } else if on {
+                if let onProfile { AccountButton(label: "Profile", width: nil, action: onProfile) }
                 AccountButton(label: "Sign out", action: onSignOut)
             } else if let onSignIn {
                 AccountButton(label: signInLabel, primary: true, action: onSignIn)

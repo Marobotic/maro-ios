@@ -187,6 +187,14 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         return t
     }()
 
+    /** Your own profile and anyone's profile page (Profiles.swift), drawn over the app. */
+    private(set) lazy var profiles: Profiles = {
+        let p = Profiles(client: client)
+        p.vm = self
+        p.together = together
+        return p
+    }()
+
     private var phone: PhonePlayer {
         if let phonePlayer { return phonePlayer }
         let p = PhonePlayer(events: self)

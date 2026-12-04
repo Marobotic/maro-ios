@@ -77,9 +77,11 @@ enum PfpURL {
 
     /**
      * The server's copy of a picture at a size it keeps, the first at least
-     * `px` wide: an account's as /avatar/<id>?s=<n>, a link guest's drawing as
-     * guestart/<noun>-<n>.png instead of its SVG. "" for anything else (they
-     * get their initials).
+     * `px` wide: an account's as /avatar/<id>?s=<n>, and past 128 px the
+     * plain link, the 256 px original (as the PC's avatar.ts), so a big
+     * picture (a profile's header on a 3x screen) is never scaled up. A link
+     * guest's drawing as guestart/<noun>-<n>.png instead of its SVG. "" for
+     * anything else (they get their initials).
      */
     static func sized(_ url: String, px: Int) -> String {
         guard url.hasPrefix("https://") else { return "" }
@@ -87,7 +89,10 @@ enum PfpURL {
         if let r = url.range(of: "^https://[^?#]*/guestart/[a-z]+(?=\\.svg([?#].*)?$)", options: .regularExpression) {
             return String(url[r]) + "-\(s).png"
         }
-        if url.contains("/avatar/") { return url + (url.contains("?") ? "&" : "?") + "s=\(s)" }
+        if url.contains("/avatar/") {
+            if px > sizes[sizes.count - 1] { return url }
+            return url + (url.contains("?") ? "&" : "?") + "s=\(s)"
+        }
         return ""
     }
 

@@ -470,6 +470,39 @@ final class MaroClient: @unchecked Sendable {
         return out
     }
 
+    /**
+     * A new profile picture (plans/profiles.md): the image itself as the body
+     * of PUT /profile/picture, with the square to keep as fractions
+     * (`crop=x,y,size`). The answer as social() shapes it: {ok, profile} or
+     * {ok: false, error, status}.
+     */
+    func putProfilePicture(_ image: Data, contentType: String, crop: (x: Double, y: Double, size: Double)) async -> JSON {
+        guard session != nil else { return ["ok": false, "error": "Sign in to your Jukebox account first", "signin": true] }
+        let f = { (v: Double) in String(format: "%.5f", min(max(v, 0), 1)) }
+        var req = request(Self.base + "/profile/picture?crop=" + f(crop.x) + "," + f(crop.y) + "," + f(max(crop.size, 0.02)),
+                          method: "PUT", timeout: 90)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        do {
+            let (data, resp) = try await http.upload(for: req, from: image)
+            checkRejected(req, resp)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            var out = JSONText.parse(data) as? JSON ?? [:]
+            if !(200..<300).contains(code) || out["ok"] as? Bool == false {
+                ConsoleLog.shared.log("MaroClient", "PUT /profile/picture HTTP \(code)")
+                out["error"] = out.str("error").ifEmpty("The music server answered \(code)")
+                out["ok"] = false
+                out["status"] = code
+                return out
+            }
+            out["ok"] = true
+            return out
+        } catch {
+            ConsoleLog.shared.log("MaroClient", "PUT /profile/picture failed: \(error.localizedDescription)")
+            return ["ok": false, "error": "Could not reach the music server"]
+        }
+    }
+
     /** A playlist's stored song list ({tracks, savedAt, snapshotId}) by "source:id", or nil. */
     func savedPlaylist(_ key: String) async -> JSON? {
         guard let got = await answer("GET", "/playlists/" + Self.escape(key)), (200..<300).contains(got.code) else { return nil }
