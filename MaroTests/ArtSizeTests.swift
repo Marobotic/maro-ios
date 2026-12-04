@@ -54,7 +54,19 @@ final class PfpURLTests: XCTestCase {
     func testAccountPictureAtTheServersSize() {
         XCTAssertEqual(PfpURL.sized("https://marobotic.dev/cache/avatar/abc?v=3", px: 96), "https://marobotic.dev/cache/avatar/abc?v=3&s=96")
         XCTAssertEqual(PfpURL.sized("https://marobotic.dev/cache/avatar/abc", px: 33), "https://marobotic.dev/cache/avatar/abc?s=64")
-        XCTAssertEqual(PfpURL.sized("https://marobotic.dev/cache/avatar/abc", px: 400), "https://marobotic.dev/cache/avatar/abc?s=128")
+        // A 64 pt profile header on a 2x screen: the 128 px copy, 1:1.
+        XCTAssertEqual(PfpURL.sized("https://marobotic.dev/cache/avatar/abc?v=3", px: 128), "https://marobotic.dev/cache/avatar/abc?v=3&s=128")
+    }
+
+    /** Past 128 px the plain link, the 256 px original (as the PC's avatar.ts): scaled down, never up. */
+    func testAccountPictureAboveTheCopiesIsTheOriginal() {
+        // A 64 pt profile header on a 3x screen (192 px).
+        XCTAssertEqual(PfpURL.sized("https://marobotic.dev/cache/avatar/abc?v=3", px: 192), "https://marobotic.dev/cache/avatar/abc?v=3")
+        XCTAssertEqual(PfpURL.sized("https://marobotic.dev/cache/avatar/abc", px: 400), "https://marobotic.dev/cache/avatar/abc")
+    }
+
+    func testGuestDrawingStaysAtItsLargestPNG() {
+        XCTAssertEqual(PfpURL.sized("https://marobotic.dev/jukebox/guestart/otter.svg", px: 192), "https://marobotic.dev/jukebox/guestart/otter-128.png")
     }
 
     func testGuestDrawingAsAPNG() {
