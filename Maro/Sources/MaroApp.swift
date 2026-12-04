@@ -16,13 +16,13 @@ struct MaroApp: App {
                     switch vm.state.listenGate {
                     case "checking":
                         CheckingAccountsScreen(vm: vm)
-                            .sheet(item: $vm.signIn) { ServiceSignInSheet(signIn: $0) }
+                            .fullScreenCover(item: $vm.signIn) { ServiceSignInSheet(signIn: $0) }
                     case "pick":
                         ListenScreen(vm: vm)
-                            .sheet(item: $vm.signIn) { ServiceSignInSheet(signIn: $0) }
+                            .fullScreenCover(item: $vm.signIn) { ServiceSignInSheet(signIn: $0) }
                     default:
                         HomeScreen(vm: vm)
-                            .sheet(item: $vm.signIn) { ServiceSignInSheet(signIn: $0) }
+                            .fullScreenCover(item: $vm.signIn) { ServiceSignInSheet(signIn: $0) }
                     }
                 } else {
                     LoginScreen(vm: vm)

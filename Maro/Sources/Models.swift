@@ -103,6 +103,8 @@ struct Track: Equatable, Hashable {
     /** Who put it in a jam's queue (a guest): their id and name, both empty otherwise. */
     var addedById = ""
     var addedBy = ""
+    /** The recording's ISRC when its service gives one (Apple Music does): kept for the server's matching. */
+    var isrc = ""
 
     /** One song reaches the panel under several ids; all of them are this song. */
     var trackIds: [String] {
@@ -140,6 +142,7 @@ struct Track: Equatable, Hashable {
         if !albumId.isEmpty { o["albumId"] = albumId }
         // Kept when this phone hands the queue back (the host's own player).
         if !addedBy.isEmpty { o["addedBy"] = ["id": addedById, "name": addedBy] }
+        if !isrc.isEmpty { o["isrc"] = isrc }
         return o
     }
 
@@ -167,7 +170,8 @@ struct Track: Equatable, Hashable {
             artistId: o.str("artistId"),
             albumId: o.str("albumId"),
             addedById: o.obj("addedBy")?.str("id") ?? "",
-            addedBy: o.obj("addedBy")?.str("name") ?? ""
+            addedBy: o.obj("addedBy")?.str("name") ?? "",
+            isrc: o.str("isrc")
         )
     }
 }
@@ -194,6 +198,32 @@ struct LibraryRow: Equatable, Hashable {
      * playlist yet (round 2 A/B). Shown as a quiet "syncing" until it lands.
      */
     var syncing = false
+}
+
+/**
+ * A sign-in under way, shown on the service's own card in Settings > Accounts
+ * and nowhere else: nothing covers the screen for it (Maro). Cards are "maro",
+ * "spotify", "ytm", "sc", "am", "ang".
+ */
+struct SignInFlow: Equatable {
+    enum Step: Equatable {
+        case connecting   // working: Connecting…, Signing out…, reading the playlists
+        case page         // the service's own page is open: finish there
+        case code         // a code to enter on the service's page (the cloud engine's YouTube Music)
+        case failed       // what went wrong, with Try again
+        case done         // Connected, for a few seconds
+        case password     // the Jukebox card asks for the password, in place
+    }
+    var step: Step
+    /** What the card says: what is going on, what to do, or what went wrong. */
+    var detail = ""
+    var code = ""
+    /** The service's page, to open again. */
+    var url = ""
+    /** Started by the cloud engine (the "login" relay): the snapshot says when it is through. */
+    var engine = false
+
+    var busy: Bool { step == .connecting || step == .page || step == .code }
 }
 
 /** A sign-in the engine started for this phone: open the page, or show the code. */
@@ -296,6 +326,10 @@ struct UiState: Equatable {
     // Music services this phone holds a session for (ServiceSessions), and
     // whether the account's copies are waiting on the password to open them.
     var services: [String] = []
+    /** Apple Music and Anghami signed in on this iPhone (WebSvc): its own, never shared. */
+    var webServices: Set<String> = []
+    /** Sign-ins under way, by card ("maro" and the services): shown in place on Settings > Accounts. */
+    var signInFlows: [String: SignInFlow] = [:]
     var devices: [Device] = []
     var playbackTarget = ""
     // This phone's relay id and the name it shows up under.

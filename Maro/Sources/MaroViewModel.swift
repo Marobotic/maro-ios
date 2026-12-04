@@ -234,6 +234,16 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         DeviceLink.shared.deviceName = Omp.phoneName
         // This phone's own YouTube Music session: restored, read, kept fresh (round 2 H).
         Task { await YtmDevice.shared.start() }
+        // Apple Music and Anghami signed in on this phone: read soon after
+        // start, then every 4 hours, as the desktop's websvc::start.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000_000)
+            while !Task.isCancelled {
+                guard let self else { return }
+                for svc in WebSvc.all where svc.signedIn { await self.syncWeb(svc) }
+                try? await Task.sleep(nanoseconds: 4 * 3600 * 1_000_000_000)
+            }
+        }
         // Covers changed on the account (Fix artwork on another device, a
         // song's first proper cover): checked now and every two minutes.
         Task.detached(priority: .utility) {
@@ -253,6 +263,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         s.solo = solo
         s.savingOffline = prefs.object(forKey: "savingOffline") as? Bool ?? true
         s.songsLimitGb = prefs.integer(forKey: "songsLimitGb")
+        s.webServices = Set(WebSvc.all.filter(\.signedIn).map(\.key))
         // The account's preferred source as last read (the account's copy wins once it answers).
         s.playbackSource = prefs.string(forKey: "preferredSource") ?? "auto"
         // Into the app at once when this phone already went in once; else the
@@ -1254,7 +1265,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
         // The saved song lists first: the rows' counts are their lengths.
         mergeSaved(Sync.savedPlaylists(snap.obj("savedPlaylists")))
-        s.library = Sync.library(snap.obj("playlists")).filter { $0.isHeader || $0.source != "local" || !deletedPlaylists.contains($0.id) }
+        accountPlaylists = snap.obj("playlists")
+        s.library = libraryRows()
         applyCounts(&s)
         // What the desktop streams and downloads at: its setting, shared.
         if let quality = snap.obj("quality") {
@@ -1266,12 +1278,128 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             s.spotifyApiConnected = spotify.bool("apiConnected")
             s.spotifyAccountName = spotify.str("accountName")
         }
-        // A sign-in that has just gone through closes its prompt.
-        if let prompt = s.loginPrompt,
-           prompt.service == "spotify" && s.spotifyConnected {
-            s.loginPrompt = nil
+        // A sign-in the cloud engine ran that has just gone through: Connected, on its card.
+        if let flow = s.signInFlows["spotify"], flow.engine, flow.step != .done, s.spotifyConnected {
+            s.signInFlows["spotify"] = SignInFlow(step: .done, detail: "Connected")
+            clearFlowSoon("spotify")
         }
         return s
+    }
+
+    // -- the library, with Apple Music and Anghami read on this phone ----------
+
+    /** The snapshot's library dict as the desktop wrote it ({"liked": [...], "spotify": [...], ...}). */
+    private var accountPlaylists: JSON?
+    /** Apple Music's and Anghami's playlists as this phone read them itself (signed in here). */
+    private var webRows: [String: [JSON]] = [:]
+
+    /**
+     * The library's rows: the account's, with Apple Music and Anghami from
+     * this phone's own read when it is signed in to them, else as the
+     * desktop listed them. Each is its own folding section (Sync.librarySections).
+     */
+    private func libraryRows() -> [LibraryRow] {
+        guard var dict = accountPlaylists ?? (webRows.isEmpty ? nil : [:]) else { return [] }
+        for (key, rows) in webRows where !rows.isEmpty { dict[key] = rows }
+        return Sync.library(dict).filter { $0.isHeader || $0.source != "local" || !deletedPlaylists.contains($0.id) }
+    }
+
+    private func publishLibrary() {
+        var s = state
+        s.library = libraryRows()
+        applyCounts(&s)
+        state = s
+    }
+
+    /**
+     * Apple Music or Anghami, signed in on this phone: is the sign-in still
+     * good, then its playlists into the library, and every list whose songs
+     * changed held here and saved to the account (PUT /playlists/<source>:<id>),
+     * so every device and the web player open them without this phone. As the
+     * desktop's websvc::sync: at sign-in, soon after start, every 4 hours.
+     */
+    func syncWeb(_ svc: WebSvc) async {
+        let good: Bool
+        do {
+            good = try await svc.check()
+        } catch {
+            let why = (error as? WebSvc.Failure)?.why ?? error.localizedDescription
+            ConsoleLog.shared.log(svc.name, "the sign-in could not be checked (\(why))")
+            return
+        }
+        if !good {
+            svc.markLost()
+            webServicesChanged()
+            setFlow(svc.key, SignInFlow(step: .failed, detail: "\(svc.name) signed this phone out"))
+            showStatus("\(svc.name) needs you to sign in again", "error")
+            return
+        }
+        let rows: [JSON]
+        do {
+            rows = try await svc.playlists()
+        } catch {
+            let why = (error as? WebSvc.Failure)?.why ?? error.localizedDescription
+            ConsoleLog.shared.log(svc.name, "could not read the playlists: \(why)")
+            return
+        }
+        webRows[svc.key] = rows
+        publishLibrary()
+        var changed = 0
+        for p in rows {
+            let row = LibraryRow(source: svc.key, label: p.str("name"), count: p.int("count"), name: p.str("name"),
+                                 id: p.str("id"), art: p.str("art"))
+            if row.id.isEmpty { continue }
+            let tracks: [Track]
+            do {
+                tracks = try await svc.tracks(row.id)
+            } catch {
+                let why = (error as? WebSvc.Failure)?.why ?? error.localizedDescription
+                ConsoleLog.shared.log(svc.name, "playlist \(row.name) could not be read: \(why)")
+                continue
+            }
+            let key = "\(svc.key):\(row.id)"
+            let held = (savedPlaylists[key]?.arr("tracks") ?? []).map { ($0 as? JSON)?.str("id") ?? "" }
+            if !tracks.isEmpty && tracks.map(\.id) != held {
+                holdList(row, tracks.map(giveVideoId), savedAt: Date().timeIntervalSince1970, offer: true)
+                changed += 1
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        if changed > 0 { ConsoleLog.shared.log(svc.name, "\(changed) playlists changed and were saved to the account") }
+    }
+
+    /**
+     * An Apple Music or Anghami list (its liked list too), read in this
+     * phone's signed-in web player and held like a Spotify one. nil when this
+     * phone is not signed in there, or the page did not answer.
+     */
+    @discardableResult
+    private func fetchWebList(_ row: LibraryRow) async -> [Track]? {
+        guard let svc = WebSvc.get(row.source), svc.signedIn, !row.id.isEmpty else { return nil }
+        let key = "\(row.source):\(row.id)"
+        guard listFetching.insert(key).inserted else { return nil }
+        defer { listFetching.remove(key) }
+        let read: [Track]
+        do {
+            read = try await svc.tracks(row.id)
+        } catch {
+            let why = (error as? WebSvc.Failure)?.why ?? error.localizedDescription
+            ConsoleLog.shared.log(svc.name, "playlist \(row.name) could not be read: \(why)")
+            return nil
+        }
+        if read.isEmpty { return nil }
+        let tracks = read.map(giveVideoId)
+        holdList(row, tracks, savedAt: Date().timeIntervalSince1970, offer: true)
+        return tracks
+    }
+
+    /** Apple Music or Anghami signed in or out here: the cards, chips, device entry and library follow. */
+    private func webServicesChanged() {
+        state.webServices = Set(WebSvc.all.filter(\.signedIn).map(\.key))
+        for svc in WebSvc.all where !svc.signedIn { webRows[svc.key] = nil }
+        publishLibrary()
+        state.services = currentServices()
+        Task { await DeviceLink.shared.register() }
     }
 
     /** Relay events arrive in bursts; one /sync after the burst is enough. */
@@ -1338,8 +1466,19 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             let prompt = LoginPrompt(service: p.str("service"), url: p.str("url"), code: p.str("code"), error: p.str("error"))
             // Spotify's page does the whole sign-in; YouTube Music needs its
             // code shown first.
+            // Either way how it goes shows on the service's card in Settings >
+            // Accounts, never over the screen.
             if prompt.error.isEmpty && prompt.code.isEmpty && !prompt.url.isEmpty { openUrl(prompt.url) }
-            state.loginPrompt = prompt
+            let flow: SignInFlow
+            if !prompt.error.isEmpty {
+                flow = SignInFlow(step: .failed, detail: prompt.error, url: prompt.url, engine: true)
+            } else if !prompt.code.isEmpty {
+                flow = SignInFlow(step: .code, detail: "Open Google's page, sign in with the Google account you use for YouTube Music, and enter this code",
+                                  code: prompt.code, url: prompt.url, engine: true)
+            } else {
+                flow = SignInFlow(step: .page, detail: "Finish signing in in the page that opened", url: prompt.url, engine: true)
+            }
+            setFlow(prompt.service, flow)
             return
         case "session.request", "session.offer", "devices.changed":
             // Between this account's devices (round 2 I).
@@ -3594,7 +3733,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         // behind that screen on a first run, quietly on every later start.
         await checkAccounts()
         guard state.listenGate == "checking" else { return }
-        if !state.services.isEmpty { return setGate("in") }
+        if !state.services.isEmpty || !state.webServices.isEmpty { return setGate("in") }
         // A service only an unreachable device has: the screen stays, offering
         // "I can't reach my other devices".
         if !state.unreachableServices.isEmpty { return }
@@ -3652,23 +3791,41 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
     }
 
-    /** The sign-in page open on this phone, if any (shown as a sheet). */
+    /** The sign-in page open on this phone, if any (a full-screen cover: the service's own page). */
     @Published var signIn: ServiceSignIn?
 
     /**
-     * YouTube Music connects and signs out only on this iPhone. Spotify and
-     * SoundCloud share their sign-in through the account. `key` is "spotify",
-     * "ytm" or "sc".
+     * YouTube Music, Apple Music and Anghami connect and sign out only on
+     * this iPhone. Spotify and SoundCloud share their sign-in through the
+     * account. `key` is "spotify", "ytm", "sc", "am" or "ang". Nothing covers
+     * the screen: the service's own page opens, and its card says how it goes.
      */
     func connectService(_ key: String) {
+        if let svc = WebSvc.get(key) {
+            if svc.signedIn {
+                setFlow(key, SignInFlow(step: .connecting, detail: "Signing out\u{2026}"))
+                Task {
+                    await svc.signOut()
+                    ConsoleLog.shared.log("ServiceSignIn", "\(svc.name) signed out on this phone")
+                    webServicesChanged()
+                    setFlow(key, nil)
+                    showStatus("Signed out of \(svc.name) on this phone. Its saved playlists stay on your account.", "ok")
+                }
+                return
+            }
+            startSignIn(key)
+            return
+        }
         let slot = key == "spotify" ? ServiceSessions.librespot : key == "ytm" ? ServiceSessions.ytm : ServiceSessions.soundcloud
         let label = key == "spotify" ? "Spotify" : key == "ytm" ? "YouTube Music" : "SoundCloud"
         if state.services.contains(slot) {
+            setFlow(key, SignInFlow(step: .connecting, detail: "Signing out\u{2026}"))
             if slot == ServiceSessions.ytm {
                 Task {
                     await YtmDevice.shared.signOut()
                     ConsoleLog.shared.log("ServiceSignIn", "YouTube Music signed out on this phone")
                     ytmSessionChanged()
+                    setFlow(key, nil)
                     showStatus("Signed out of YouTube Music on this phone", "ok")
                 }
                 return
@@ -3678,6 +3835,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 ConsoleLog.shared.log("ServiceSignIn", "\(label) signed out")
                 if slot == ServiceSessions.librespot { Spotify.shared.start() }   // no login: stops it
                 state.services = currentServices()
+                setFlow(key, nil)
                 showStatus("Signed out of \(label) on every device", "ok")
             }
             return
@@ -3687,51 +3845,105 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     /** Sign in on this phone; only Spotify and SoundCloud publish to the account. */
     private func startSignIn(_ key: String) {
+        let web = WebSvc.get(key)
         let slot = key == "spotify" ? ServiceSessions.librespot : key == "ytm" ? ServiceSessions.ytm : ServiceSessions.soundcloud
-        let label = key == "spotify" ? "Spotify" : key == "ytm" ? "YouTube Music" : "SoundCloud"
-        // YouTube Music's session stays on this phone, so it needs no account key.
-        guard key == "ytm" || ServiceSessions.shared.hasKey else {
+        let label = web?.name ?? (key == "spotify" ? "Spotify" : key == "ytm" ? "YouTube Music" : "SoundCloud")
+        // YouTube Music's, Apple Music's and Anghami's sessions stay on this phone, so they need no account key.
+        guard key == "ytm" || web != nil || ServiceSessions.shared.hasKey else {
             ConsoleLog.shared.log("ServiceSignIn", "\(label) connect blocked: Jukebox sign-in required")
-            showStatus("Sign in to Jukebox again to connect music services.", "info")
+            setFlow(key, SignInFlow(step: .failed, detail: "Sign in to Jukebox again first (Sign in again on the Jukebox card above)"))
             return
         }
+        setFlow(key, SignInFlow(step: .page, detail: "Finish signing in in the page that opened"))
         signIn = ServiceSignIn(service: key) { [weak self] outcome in
             guard let self else { return }
             self.signIn = nil
             switch outcome {
             case .session(let payload):
                 ConsoleLog.shared.log("ServiceSignIn", "\(label) sign-in completed; publishing session")
+                self.setFlow(key, SignInFlow(step: .connecting, detail: "Signed in - saving it to your account\u{2026}"))
                 Task { await self.saveSession(slot, payload, label: label) }
             case .device:
-                ConsoleLog.shared.log("ServiceSignIn", "YouTube Music signed in on this phone")
-                Task { await self.ytmSignedInHere() }
+                if let web {
+                    ConsoleLog.shared.log("ServiceSignIn", "\(web.name) signed in on this phone")
+                    self.setFlow(key, SignInFlow(step: .connecting, detail: "Signed in - reading your playlists\u{2026}"))
+                    Task { await self.webSignedInHere(web) }
+                } else {
+                    ConsoleLog.shared.log("ServiceSignIn", "YouTube Music signed in on this phone")
+                    Task { await self.ytmSignedInHere() }
+                }
             case .spotifyToken(let token):
                 ConsoleLog.shared.log("ServiceSignIn", "Spotify authorization received; starting player sign-in")
-                showStatus("Signing in to Spotify…", "info")
+                self.setFlow(key, SignInFlow(step: .connecting, detail: "Signing in to Spotify\u{2026}"))
                 Spotify.shared.onLoggedIn = { [weak self] creds in
                     Task { await self?.saveSession(ServiceSessions.librespot, ["credentials": creds], label: "Spotify") }
                 }
                 Spotify.shared.signIn(token: token)
             case .failed(let why):
                 ConsoleLog.shared.log("ServiceSignIn", "\(label) sign-in failed: \(why)")
-                showStatus(why, "error")
+                self.setFlow(key, SignInFlow(step: .failed, detail: why))
             case .cancelled:
                 ConsoleLog.shared.log("ServiceSignIn", "\(label) sign-in cancelled")
-                break
+                self.setFlow(key, nil)
             }
         }
     }
 
     private func saveSession(_ slot: String, _ payload: JSON, label: String) async {
+        let card = slot == ServiceSessions.librespot ? "spotify" : "sc"
         if let why = await ServiceSessions.shared.publish(slot, payload, client: client) {
             ConsoleLog.shared.log("ServiceSignIn", "\(label) session publish failed: \(why)")
-            showStatus(why, "error")
+            setFlow(card, SignInFlow(step: .failed, detail: why))
             return
         }
         ConsoleLog.shared.log("ServiceSignIn", "\(label) signed in")
         state.services = currentServices()
         if slot == ServiceSessions.librespot { Spotify.shared.start() }
+        setFlow(card, SignInFlow(step: .done, detail: "Connected"))
         showStatus("Signed in to \(label) - on your account, so every device has it", "ok")
+    }
+
+    /** Apple Music or Anghami signed in on this phone: who it is, its playlists into the library. */
+    private func webSignedInHere(_ svc: WebSvc) async {
+        await svc.signedInNow()
+        webServicesChanged()
+        setFlow(svc.key, SignInFlow(step: .done, detail: "Connected"))
+        showStatus("Signed in to \(svc.name) on this phone", "ok")
+        checkHealth(force: true, only: svc.key)
+        await syncWeb(svc)
+    }
+
+    // -- sign-in progress, on each service's own card ---------------------------
+
+    private var flowClears: [String: Task<Void, Never>] = [:]
+
+    /** `key`'s card shows `flow`; nil clears it. Connected goes by itself after a few seconds. */
+    func setFlow(_ key: String, _ flow: SignInFlow?) {
+        flowClears[key]?.cancel()
+        flowClears[key] = nil
+        state.signInFlows[key] = flow
+        if flow?.step == .done { clearFlowSoon(key) }
+    }
+
+    private func clearFlowSoon(_ key: String) {
+        flowClears[key]?.cancel()
+        flowClears[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, let self, self.state.signInFlows[key]?.step == .done else { return }
+            self.state.signInFlows[key] = nil
+        }
+    }
+
+    /** The card's Cancel: the sign-in page closes and the card is as it was. */
+    func cancelSignIn(_ key: String) {
+        if signIn?.service == key { signIn?.cancel() }
+        setFlow(key, nil)
+    }
+
+    /** The card's Try again. */
+    func retrySignIn(_ key: String) {
+        setFlow(key, nil)
+        purgeAndSignIn(key)
     }
 
     /**
@@ -4040,6 +4252,22 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         return found.first(where: { Match.sameSong($0, t) })?.id ?? ""
     }
 
+    /**
+     * The song's own page on Apple Music or Anghami (`key`): its own id
+     * there, else the same recording found by searching that service in this
+     * phone's signed-in web player (Match.sameSong). "" when there is none or
+     * the service is not signed in here: never a search link. The desktop's
+     * song.links does the same.
+     */
+    func webTwin(_ t: Track, _ key: String) async -> String {
+        if let own = [t.id, t.sourceId].first(where: { WebSvcIds.validId(key, $0) }) { return WebSvcIds.songUrl(own) }
+        guard let svc = WebSvc.get(key), svc.signedIn, !t.title.isBlank else { return "" }
+        let artist = Omp.plainText(String(t.artist.split(separator: ",").first ?? ""))
+        let q = [Omp.plainText(t.title), artist].filter { !$0.isEmpty }.joined(separator: " ")
+        let found = (try? await svc.search(q, limit: 10)) ?? []
+        return WebSvcIds.pageFromSearch(key, ids: found.map(\.id)) { i in Match.sameSong(t, found[i]) }
+    }
+
     /** Where the song menu stands on this song: its queue place, what is known of it, its links. */
     func menuFacts(_ t: Track) -> SongMenuFacts {
         let queue = isPhone ? state.localQueue : state.queue
@@ -4079,7 +4307,9 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     /** "Copy link": the song's own page on the service it is from. */
     func copySongLink(_ t: Track) {
         Task { @MainActor in
-            let service = t.source == "spotify" || t.source == "sc" ? t.source : "ytm"
+            // An Apple Music or Anghami song: its own page there (an upload only its owner has goes by its YouTube twin).
+            let own = WebSvc.isService(t.source) && !WebSvcIds.songUrl(t.id).isEmpty
+            let service = t.source == "spotify" || t.source == "sc" || own ? t.source : "ytm"
             copyLink(await linkOn(t, service), Omp.sourceLabel(service))
         }
     }
@@ -4098,6 +4328,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             if id.isEmpty { id = await withTimeout(4) { await SoundCloud.shared.equivalent(of: t, loose: false)?.id } ?? "" }
             let page = id.isEmpty ? "" : (await withTimeout(4) { await SoundCloud.shared.pageUrl(id) } ?? "")
             return page.isEmpty ? SoundCloud.searchUrl(query) : page
+        case "am", "ang": return await webTwin(t, service)
         default: return ""
         }
     }
@@ -4422,6 +4653,27 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             // this phone, then the desktop page by page.
             if await fetchAccountList(row) != nil { return }
             if await fetchSpotifyList(row) != nil { return }
+            // Apple Music and Anghami: read in this phone's signed-in web player.
+            if await fetchWebList(row) != nil { return }
+            if let svc = WebSvc.get(row.source) {
+                if svc.signedIn {
+                    if state.selectedPlaylist?.id == row.id {
+                        state.playlistLoading = false
+                        state.playlistHasMore = false
+                        state.playlistError = "Could not load this \(svc.name) playlist on this phone"
+                    }
+                    return
+                }
+                // Not signed in here: a signed-in desktop is asked, and the list says what to do when none answers.
+                if state.selectedPlaylist?.id == row.id { loadPlaylistPage(0) }
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                if state.selectedPlaylist?.id == row.id && state.playlistTracks.isEmpty && state.playlistError.isEmpty {
+                    state.playlistLoading = false
+                    state.playlistHasMore = false
+                    state.playlistError = "This \(svc.name) playlist isn't saved to your account yet. Sign in to \(svc.name) in Settings > Accounts to load it here."
+                }
+                return
+            }
             if state.selectedPlaylist?.id == row.id { loadPlaylistPage(0) }
         }
     }
@@ -4564,6 +4816,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     func refreshOpenPlaylist() async {
         guard let row = state.selectedPlaylist, row.source != "liked" else { return }
         if await fetchSpotifyList(row) != nil { return }
+        if await fetchWebList(row) != nil { return }
         if await fetchAccountList(row) != nil { return }
         if row.source != "local" {
             state.playlistLoadingMore = false
@@ -5130,7 +5383,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         }
         let scToken = ServiceSessions.shared.session(ServiceSessions.soundcloud)?.str("token") ?? ""
         let ytmOn = YtmDevice.shared.signedIn
-        var signed: [String: Bool] = ["maro": state.signedIn, "spotify": Spotify.shared.hasLogin, "ytm": ytmOn, "sc": !scToken.isEmpty]
+        var signed: [String: Bool] = ["maro": state.signedIn, "spotify": Spotify.shared.hasLogin, "ytm": ytmOn, "sc": !scToken.isEmpty,
+                                      "am": WebSvc.am.signedIn, "ang": WebSvc.ang.signedIn]
         // One row's Check now: only that service.
         if let only { signed = signed.filter { $0.key == only } }
         let online = state.online
@@ -5174,6 +5428,22 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 if let me { Plans.shared.set("sc", me.str("name"), me.str("plan")) }
             }
         }
+        // Apple Music and Anghami: asked in this phone's own signed-in web player.
+        for svc in WebSvc.all where signed[svc.key] == true {
+            Task {
+                do {
+                    if try await svc.check() {
+                        state.health[svc.key] = HealthState(state: "yes", why: "Signed in on this phone")
+                    } else {
+                        svc.markLost()
+                        webServicesChanged()
+                        state.health[svc.key] = HealthState(state: "no", why: "\(svc.name) signed this phone out - Sign in again")
+                    }
+                } catch {
+                    state.health[svc.key] = HealthState(state: "no", why: "\(svc.name)'s web player didn't answer")
+                }
+            }
+        }
     }
 
     /**
@@ -5200,8 +5470,41 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     /** "Purge and sign in": a new sign-in, whose session replaces the one that stopped working. */
     func purgeAndSignIn(_ key: String) {
-        if key == "maro" { return signOutMaro() }
+        // Jukebox: its password, in its own card; nothing else opens.
+        if key == "maro" { return setFlow("maro", SignInFlow(step: .password, detail: "Enter your Jukebox password")) }
+        if let svc = WebSvc.get(key) {
+            // A sign-in the service stopped accepting: cleared here, then its page again.
+            Task {
+                await svc.signOut()
+                webServicesChanged()
+                startSignIn(key)
+            }
+            return
+        }
         startSignIn(key)
+    }
+
+    /**
+     * The Jukebox account signed in again from its card: the same account,
+     * its password checked by the server, and the key that opens the
+     * account's music services taken from it.
+     */
+    func jukeboxSignIn(_ password: String) {
+        let email = state.email.isEmpty ? (client.email ?? "") : state.email
+        guard !password.isEmpty, !email.isEmpty else { return }
+        setFlow("maro", SignInFlow(step: .connecting, detail: "Signing in"))
+        Task {
+            guard await client.login(email, password) else {
+                setFlow("maro", SignInFlow(step: .failed, detail: "Sign in failed. Check the password."))
+                return
+            }
+            _ = await ServiceSessions.shared.unlock(password: password, email: email)
+            state.signedIn = true
+            state.email = client.email ?? email
+            setFlow("maro", SignInFlow(step: .done, detail: "Connected"))
+            await refreshServices()
+            checkHealth(force: true, only: "maro")
+        }
     }
 
     func purge(_ scope: String) {
@@ -5648,19 +5951,52 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             }
             return
         }
+        // A pasted Apple Music or Anghami link goes whole to its reader, which says what it is.
+        if let svc = WebSvc.get(WebSvcIds.linkService(q)) {
+            Task { @MainActor in
+                guard svc.signedIn else { return done([], "Sign in to \(svc.name) in Settings > Accounts to open its links") }
+                do {
+                    let got = try await svc.resolve(q)
+                    let name = got.name.ifEmpty(got.kind == "album" ? "\(svc.name) album" : "\(svc.name) playlist")
+                    done(got.tracks.map { self.giveVideoId($0) }, "Couldn't open that link.", list: name)
+                } catch {
+                    let why = (error as? WebSvc.Failure)?.why ?? error.localizedDescription
+                    ConsoleLog.shared.log(svc.name, "could not open a pasted link: \(why)")
+                    done([], "Couldn't open that link.")
+                }
+            }
+            return
+        }
         let source = state.searchSource
+        if let svc = WebSvc.get(source), !svc.signedIn {
+            return done([], "Sign in to \(svc.name) in Settings to search it")
+        }
         let wantSpotify = (source.isEmpty || source == "spotify") && Spotify.shared.hasLogin
         let wantYouTube = source.isEmpty || source == "ytm"
         let wantSoundCloud = source.isEmpty || source == "sc"
+        // Apple Music and Anghami: searched in their signed-in page, when signed in here.
+        let wantWeb = WebSvc.all.filter { $0.signedIn && (source.isEmpty || source == $0.key) }
         if wantSpotify { Spotify.shared.start() }
         Task { @MainActor in
+            let webAsks: [(key: String, ask: Task<[Track], Never>)] = wantWeb.map { svc in
+                (key: svc.key, ask: Task { @MainActor () -> [Track] in
+                    do {
+                        return try await svc.search(q)
+                    } catch {
+                        let why = (error as? WebSvc.Failure)?.why ?? error.localizedDescription
+                        ConsoleLog.shared.log(svc.name, "search failed: \(why)")
+                        return []
+                    }
+                })
+            }
             async let sp: [Track] = wantSpotify ? Spotify.shared.search(q) : []
             async let yt: [Track] = wantYouTube ? YouTubeDirect.shared.search(q) : []
             async let sc: [Track] = wantSoundCloud ? ((try? await SoundCloud.shared.search(q)) ?? []) : []
             let (a, b, c) = await (sp, yt, sc)
-            // The preferred service's copy first, then Spotify, YouTube, SoundCloud.
+            // The preferred service's copy first, then Spotify, YouTube, SoundCloud, Apple Music, Anghami.
             var lists = ["spotify": a, "ytm": b, "sc": c]
-            let order = [state.playbackSource] + ["spotify", "ytm", "sc"]
+            for web in webAsks { lists[web.key] = await web.ask.value.map { self.giveVideoId($0) } }
+            let order = [state.playbackSource] + ["spotify", "ytm", "sc", "am", "ang"]
             var merged: [Track] = []
             for key in order where lists[key] != nil {
                 merged = Self.merge(merged, lists[key] ?? [])

@@ -37,6 +37,9 @@ enum Omp {
     static let spotify = Color(hex: 0x1DB954)
     static let ytm = Color(hex: 0xFF0033)
     static let sc = Color(hex: 0xFF5500)
+    // Apple Music and Anghami: the desktop's C.am / C.ang (plans/apple-music-anghami.md).
+    static let am = Color(hex: 0xFA243C)
+    static let ang = Color(hex: 0x8E2DE2)
     static let maro = Color(hex: 0x8A63D2)
     // The playing copy's bitrate against the tier chosen in Settings: at it,
     // or below it while the droplet fetches it. The same colours as desktop.
@@ -229,6 +232,8 @@ enum Omp {
         case "spotify": return spotify
         case "ytm": return ytm
         case "sc": return sc
+        case "am": return am
+        case "ang": return ang
         default: return themeAccent
         }
     }

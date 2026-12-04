@@ -116,3 +116,97 @@ final class SongMenuFactsTests: XCTestCase {
         XCTAssertEqual(f.radio, true)
     }
 }
+
+/** Apple Music and Anghami ids and pages, as the desktop's websvc.rs reads them. */
+final class WebSvcIdsTests: XCTestCase {
+    func testIdsAndLinks() {
+        XCTAssertTrue(WebSvcIds.validId("am", "am-1440857781"))
+        XCTAssertTrue(WebSvcIds.validId("am", "am-l-i_AbC123"))
+        XCTAssertTrue(WebSvcIds.validId("ang", "ang-98765"))
+        for bad in ["1440857781", "am-", "am-l-i.AbC", "am-undefined", "ang-1:2", "sc-12"] {
+            XCTAssertFalse(WebSvcIds.validId("am", bad), bad)
+        }
+        XCTAssertEqual(WebSvcIds.songUrl("am-1440857781"), "https://music.apple.com/us/song/1440857781")
+        XCTAssertEqual(WebSvcIds.songUrl("ang-98765"), "https://play.anghami.com/song/98765")
+        XCTAssertEqual(WebSvcIds.songUrl("am-l-i_AbC123"), "", "an upload has no page")
+        XCTAssertEqual(WebSvcIds.songUrl("dQw4w9WgXcQ"), "")
+    }
+
+    func testPastedLinks() {
+        XCTAssertEqual(WebSvcIds.linkService("https://music.apple.com/us/album/x/123?i=456"), "am")
+        XCTAssertEqual(WebSvcIds.linkService("https://play.anghami.com/song/98765"), "ang")
+        XCTAssertEqual(WebSvcIds.linkService("https://open.spotify.com/track/1"), "")
+        XCTAssertEqual(WebSvcIds.linkService("https://music.apple.com.evil.example/us/song/1"), "")
+        XCTAssertEqual(WebSvcIds.linkService("anghami"), "")
+    }
+
+    func testReadsTheAgreedSongShape() {
+        let rows: [Any] = [
+            ["source": "am", "id": "am-1440857781", "title": "Cool Kids", "artist": "Echosmith", "album": "Talking Dreams", "duration": 216,
+             "art": "https://is1-ssl.mzstatic.com/a/600x600bb.jpg", "isrc": "USWB11300560", "url": "https://elsewhere.example/x", "videoId": ""] as [String: Any],
+            ["source": "am", "id": "am-l-i_X1", "title": "My upload", "artist": "Me", "duration": "12.5", "art": "data:image/png;base64,xx"] as [String: Any],
+            ["source": "am", "id": "1440857781", "title": "No prefix"] as [String: Any],
+            ["source": "am", "id": "am-2", "title": ""] as [String: Any],
+            ["source": "am", "id": "am-3", "title": "A twin", "videoId": "dQw4w9WgXcQ"] as [String: Any],
+            ["source": "am", "id": "am-4", "title": "Not a twin", "videoId": "short"] as [String: Any],
+            NSNull(),
+        ]
+        let t = WebSvcIds.songRows("am", rows)
+        XCTAssertEqual(t.count, 4)
+        XCTAssertEqual(t[0]["id"] as? String, "am-1440857781")
+        XCTAssertEqual(t[0]["source"] as? String, "am")
+        XCTAssertEqual(t[0]["duration"] as? Double, 216)
+        XCTAssertEqual(t[0]["isrc"] as? String, "USWB11300560")
+        XCTAssertEqual(t[0]["album"] as? String, "Talking Dreams")
+        XCTAssertEqual(t[0]["url"] as? String, "https://music.apple.com/us/song/1440857781", "the page's own link is not taken")
+        XCTAssertEqual(t[1]["duration"] as? Double, 12.5)
+        XCTAssertEqual(t[1]["art"] as? String, "", "only https pictures")
+        XCTAssertNil(t[1]["url"], "an upload has no page")
+        XCTAssertEqual(t[2]["videoId"] as? String, "dQw4w9WgXcQ")
+        XCTAssertEqual(t[3]["videoId"] as? String, "")
+        XCTAssertEqual(WebSvcIds.songRows("ang", rows).count, 0, "another service's rows are not ours")
+    }
+
+    func testAnghamiSongs() {
+        let rows: [Any] = [["source": "ang", "id": "ang-1284237007", "title": "Ya Ana", "artist": "Fairuz", "duration": 223.89,
+                            "art": "https://artwork.anghcdn.co/?id=1&size=600", "isrc": ""] as [String: Any]]
+        let t = WebSvcIds.songRows("ang", rows)
+        XCTAssertEqual(t.count, 1)
+        XCTAssertEqual(t[0]["duration"] as? Double ?? 0, 223.89, accuracy: 0.001)
+        XCTAssertNil(t[0]["isrc"])
+        XCTAssertEqual(t[0]["url"] as? String, "https://play.anghami.com/song/1284237007")
+    }
+
+    func testTheLikedListComesFirstUnderItsOwnName() {
+        let v: [Any] = [
+            ["id": "p.1", "name": "Gym", "count": "12", "art": "", "owner": ""] as [String: Any],
+            ["id": "__liked__", "name": "Titres favoris", "count": 40] as [String: Any],
+            ["id": ""] as [String: Any],
+        ]
+        let rows = WebSvcIds.playlistRows("am", v)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[0]["id"] as? String, "__liked__")
+        XCTAssertEqual(rows[0]["name"] as? String, "Favorite Songs")
+        XCTAssertEqual(rows[0]["count"] as? Int, 40)
+        XCTAssertEqual(rows[0]["liked"] as? Bool, true)
+        XCTAssertEqual(rows[1]["owner"] as? String, "You")
+        XCTAssertEqual(rows[1]["count"] as? Int, 12)
+        XCTAssertEqual(rows[1]["source"] as? String, "am")
+        let ang = WebSvcIds.playlistRows("ang", [["id": "__liked__"] as [String: Any]])
+        XCTAssertEqual(ang.first?["name"] as? String, "Likes")
+    }
+
+    func testOnlyARealReaderIsKept() {
+        XCTAssertTrue(WebSvcIds.isReader("(function () { window.__jbsvc = {}; })();"))
+        XCTAssertFalse(WebSvcIds.isReader("<html>window.__jbsvc;</html>"))
+        XCTAssertFalse(WebSvcIds.isReader("{\"ok\":false,\"error\":\"not signed in\"}"))
+        XCTAssertFalse(WebSvcIds.isReader("(() => { window.__jbsvc = {"), "cut short")
+    }
+
+    func testOnlyARealMatchGivesAPage() {
+        let ids = ["am-1", "am-2", "ang-3"]
+        XCTAssertEqual(WebSvcIds.pageFromSearch("am", ids: ids) { $0 == 1 }, "https://music.apple.com/us/song/2")
+        XCTAssertEqual(WebSvcIds.pageFromSearch("am", ids: ids) { _ in false }, "", "never a search link")
+        XCTAssertEqual(WebSvcIds.pageFromSearch("am", ids: ids) { $0 == 2 }, "", "not that service's song")
+    }
+}

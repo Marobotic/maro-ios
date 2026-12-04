@@ -477,6 +477,8 @@ struct BrandLogo: View {
         case "ytm": return "ytm"
         case "youtube": return "youtube"
         case "sc", "soundcloud": return "sc"
+        case "am": return "am"
+        case "ang": return "ang"
         default: return nil
         }
     }

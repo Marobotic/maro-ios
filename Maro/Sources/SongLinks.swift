@@ -26,7 +26,11 @@ struct SongService {
 final class SongLinks: ObservableObject {
     static let shared = SongLinks()
 
-    /** Every service in the one order: YouTube, Spotify, SoundCloud. */
+    /**
+     * Every service in the one order: YouTube, Spotify, SoundCloud, Apple
+     * Music, Anghami. Apple Music and Anghami are never played from (their
+     * audio is DRM; their songs play as the YouTube twin), so no Play on.
+     */
     static let services: [SongService] = [
         SongService(key: "ytm", label: "YouTube Music", glyph: .ytm, plays: true) { t, vm in
             let id = await vm.youtubeTwin(t)
@@ -46,6 +50,8 @@ final class SongLinks: ObservableObject {
             if id.isEmpty { return "" }
             return await SoundCloud.shared.pageUrl(id)
         },
+        SongService(key: "am", label: "Apple Music", glyph: .note, plays: false) { t, vm in await vm.webTwin(t, "am") },
+        SongService(key: "ang", label: "Anghami", glyph: .note, plays: false) { t, vm in await vm.webTwin(t, "ang") },
     ]
 
     static func service(_ key: String) -> SongService? { services.first { $0.key == key } }

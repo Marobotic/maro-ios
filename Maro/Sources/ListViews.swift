@@ -803,6 +803,14 @@ private struct SearchView: View {
     @ObservedObject var vm: MaroViewModel
     @FocusState private var focused: Bool
 
+    /** The filters: Apple Music and Anghami only while signed in on this phone, as on the desktop. */
+    private var searchChips: [(String, String)] {
+        var out = searchSources
+        if state.webServices.contains("am") { out.append(("am", "Apple Music")) }
+        if state.webServices.contains("ang") { out.append(("ang", "Anghami")) }
+        return out
+    }
+
     var body: some View {
         let query = state.searchText.trimmingCharacters(in: .whitespaces)
         VStack(spacing: 0) {
@@ -849,7 +857,7 @@ private struct SearchView: View {
                 .padding(.top, 12)
             } else {
                 FlowRow(spacing: 4) {
-                    ForEach(searchSources, id: \.0) { option in
+                    ForEach(searchChips, id: \.0) { option in
                         MButton(option.1, kind: state.searchSource == option.0 ? .selected : .ghost) { vm.pickSearchSource(option.0) }
                     }
                 }

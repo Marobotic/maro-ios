@@ -115,6 +115,9 @@ final class DeviceLink {
             "services": [
                 "spotify": ServiceSessions.shared.session(ServiceSessions.librespot) != nil,
                 "soundcloud": ServiceSessions.shared.session(ServiceSessions.soundcloud) != nil,
+                // Signed in on this phone only, as the desktop's services.am / services.ang.
+                "am": WebSvc.am.signedIn,
+                "ang": WebSvc.ang.signedIn,
             ] as JSON,
             "active": active,
         ]

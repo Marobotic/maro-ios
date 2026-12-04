@@ -203,7 +203,6 @@ struct HomeScreen: View {
         .overlay(alignment: .top) { InviteBanner(together: vm.together) }
         .overlay { if let dialog { DialogView(dialog: dialog) { self.dialog = nil }.id(dialog.id) } }
         .onChange(of: vm.jamRequest) { withAnimation(.easeOut(duration: 0.3)) { jamOpen = true } }
-        .overlay { if let prompt = vm.state.loginPrompt { LoginPromptView(prompt: prompt, vm: vm) } }
     }
 }
 
@@ -890,51 +889,3 @@ struct MenuItemStyle: ButtonStyle {
     }
 }
 
-/**
- * A sign-in the cloud engine started for this phone. YouTube Music signs in
- * with a code approved on Google's page; Spotify's page (opened already) does
- * it all, so this only says what is going on.
- */
-private struct LoginPromptView: View {
-    let prompt: LoginPrompt
-    @ObservedObject var vm: MaroViewModel
-
-    var body: some View {
-        let label = prompt.service == "spotify" ? "Spotify" : "YouTube Music"
-        let body = !prompt.error.isEmpty ? prompt.error
-            : !prompt.code.isEmpty ? "Open Google's page, sign in with the Google account you use for YouTube Music, and enter this code:"
-            : "Finish signing in on the Spotify page that just opened, then come back here."
-        ZStack {
-            Color.black.opacity(0.72).ignoresSafeArea().onTapGesture { vm.dismissLogin() }
-            VStack(alignment: .leading, spacing: 14) {
-                OmpText("Connect \(label)", size: 16, color: Omp.foreground, bold: true)
-                OmpText(body, size: 12, color: prompt.error.isEmpty ? Omp.t2 : Omp.urgent, maxLines: 6)
-                    .lineSpacing(5)
-                if !prompt.code.isEmpty {
-                    Text(prompt.code).font(Omp.font(Omp.TypeSize.code, bold: true, exact: true)).foregroundColor(Omp.foreground)
-                        .frame(maxWidth: .infinity).textSelection(.enabled)
-                        .padding(.vertical, 6)
-                }
-                HStack(spacing: 8) {
-                    if !prompt.code.isEmpty {
-                        MButton("Copy code", small: false, expand: true) {
-                            UIPasteboard.general.string = prompt.code
-                            vm.showStatus("Code copied", "ok")
-                        }
-                    }
-                    if !prompt.url.isEmpty && prompt.error.isEmpty {
-                        MButton(prompt.code.isEmpty ? "Open again" : "Open Google", kind: .primary, small: false, expand: true) {
-                            vm.openUrl(prompt.url)
-                        }
-                    }
-                }
-                MButton(prompt.error.isEmpty ? "Done" : "Close", small: false, expand: true) { vm.dismissLogin() }
-            }
-            .padding(24)
-            .frame(maxWidth: 420)
-            .background(Omp.popup)
-            .overlay(Rectangle().strokeBorder(Omp.themeAccent, lineWidth: 1))
-            .padding(16)
-        }
-    }
-}

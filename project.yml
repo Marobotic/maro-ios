@@ -6,15 +6,21 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.5.7"
-    CURRENT_PROJECT_VERSION: "57"
+    MARKETING_VERSION: "0.5.8"
+    CURRENT_PROJECT_VERSION: "58"
 targets:
   Maro:
     type: application
     platform: iOS
     sources:
       - Maro/Sources
-      - Maro/Resources
+      - path: Maro/Resources
+        excludes:
+          - "WebSvc/**"
+      # The Apple Music and Anghami readers bundled as the fallback (WebSvc.swift):
+      # copied as they are, never compiled.
+      - path: Maro/Resources/WebSvc
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.marobotic.maro

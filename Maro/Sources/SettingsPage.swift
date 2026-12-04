@@ -84,14 +84,19 @@ struct SettingsPage: View {
                               onSignOut: {
                                   present(.confirm(message: "Sign out of Jukebox on this phone? Your other devices stay signed in.", confirm: "Sign out") { vm.signOutMaro() })
                               },
-                              onPurge: { purgeAndSignIn("maro", "Jukebox") },
-                              onProfile: { vm.profiles.openMine() })
+                              // Its password, in this card: nothing opens over the screen.
+                              onPurge: { vm.purgeAndSignIn("maro") },
+                              onProfile: { vm.profiles.openMine() },
+                              flow: state.signInFlows["maro"], vm: vm)
             service("ytm", "YouTube Music", slot: ServiceSessions.ytm, who: YtmDevice.shared.account)
             service("spotify", "Spotify", slot: ServiceSessions.librespot, who: Spotify.shared.user)
             service("sc", "SoundCloud", slot: ServiceSessions.soundcloud,
                     who: ServiceSessions.shared.session(ServiceSessions.soundcloud)?.obj("user")?.str("name") ?? "")
+            // Apple Music and Anghami: signed in on this phone, in its own web view.
+            webService(WebSvc.am)
+            webService(WebSvc.ang)
         }
-        SettingsNote("Spotify and SoundCloud are shared between your devices and kept on your account. Sign in to YouTube Music on each device; its Google session stays on that device.")
+        SettingsNote("Spotify and SoundCloud are shared between your devices and kept on your account. Sign in to YouTube Music, Apple Music and Anghami on each device; their sessions stay on that device. Apple Music and Anghami songs play as their YouTube Music copy.")
     }
 
     private func service(_ key: String, _ label: String, slot: String, who: String) -> ServiceAccountRow {
@@ -101,7 +106,21 @@ struct SettingsPage: View {
             on: on, health: state.health[key], signInLabel: "Connect",
             onSignIn: { vm.connectService(key) },
             onSignOut: { vm.connectService(key) },
-            onPurge: { purgeAndSignIn(key, label) }
+            onPurge: { purgeAndSignIn(key, label) },
+            flow: state.signInFlows[key], vm: vm
+        )
+    }
+
+    private func webService(_ svc: WebSvc) -> ServiceAccountRow {
+        let on = state.webServices.contains(svc.key)
+        return ServiceAccountRow(
+            service: svc.key, label: svc.name, who: on ? svc.identity : "", plan: on ? svc.plan : "",
+            on: on, health: state.health[svc.key], signInLabel: "Connect",
+            onSignIn: { vm.connectService(svc.key) },
+            onSignOut: { vm.connectService(svc.key) },
+            onPurge: { vm.purgeAndSignIn(svc.key) },
+            flow: state.signInFlows[svc.key], vm: vm,
+            offLine: svc.lost ? "Signed out by \(svc.name)" : ""
         )
     }
 
@@ -637,15 +656,24 @@ private struct ServiceAccountRow: View {
     let onPurge: (() -> Void)?
     /** Jukebox's own row: Profile next to Sign out. */
     var onProfile: (() -> Void)? = nil
+    /** A sign-in under way for this card: shown here, in place, never over the screen. */
+    var flow: SignInFlow? = nil
+    var vm: MaroViewModel? = nil
+    /** What a signed-out row says instead of "Not connected". */
+    var offLine = ""
 
     var body: some View {
         let state = health?.state ?? (on ? "checking" : "off")
         let broken = state == "no" || state == "offline"
+        let working = flow.map { $0.busy } ?? false
         let line: String = {
+            if let flow, flow.step == .done { return "Connected" }
+            if let flow, flow.step == .connecting { return flow.detail.ifBlank("Connecting\u{2026}") }
+            if working { return "Connecting\u{2026}" }
             if state == "no" { return "Not working" }
             if state == "offline" { return "Offline" }
             if on { return who.ifBlank("Signed in") }
-            return service == "maro" ? "Not signed in" : "Not connected"
+            return service == "maro" ? "Not signed in" : offLine.ifBlank("Not connected")
         }()
         let dot: Color = {
             switch state {
@@ -657,36 +685,111 @@ private struct ServiceAccountRow: View {
             }
         }()
         let tint = service == "maro" ? Omp.themeAccent : Omp.sourceColor(service)
-        HStack(spacing: 14) {
-            BrandLogo(key: service, size: 32)
-            VStack(alignment: .leading, spacing: 2) {
-                OmpText(label, size: Omp.TypeSize.body, color: Omp.foreground, bold: true)
-                    .frame(height: 18)
-                HStack(spacing: 8) {
-                    OmpText(line, size: Omp.TypeSize.secondary, color: broken ? Omp.danger : Omp.t2)
+        let underWay = flow != nil && flow?.step != .done && vm != nil
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                BrandLogo(key: service, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    OmpText(label, size: Omp.TypeSize.body, color: Omp.foreground, bold: true)
                         .frame(height: 18)
-                        .layoutPriority(-1)
-                    if on && !broken && !plan.isEmpty { PlanTag(plan: plan, tint: tint, dark: service == "spotify") }
+                    HStack(spacing: 8) {
+                        OmpText(line, size: Omp.TypeSize.secondary, color: broken && !working ? Omp.danger : Omp.t2)
+                            .frame(height: 18)
+                            .layoutPriority(-1)
+                        if on && !broken && !plan.isEmpty && flow == nil { PlanTag(plan: plan, tint: tint, dark: service == "spotify") }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if working {
+                    OmpSpinner(size: 12, color: tint)
+                } else {
+                    Rectangle().fill(dot).frame(width: 8, height: 8)
+                }
+                if underWay, let vm {
+                    // Under way: the one way out is Cancel, here.
+                    AccountButton(label: "Cancel") { vm.cancelSignIn(service) }
+                } else if state == "no", let onPurge {
+                    AccountButton(label: "Sign in again", primary: true, action: onPurge)
+                } else if on {
+                    if let onProfile { AccountButton(label: "Profile", width: nil, action: onProfile) }
+                    AccountButton(label: "Sign out", action: onSignOut)
+                } else if let onSignIn {
+                    AccountButton(label: signInLabel, primary: true, action: onSignIn)
+                } else {
+                    Color.clear.frame(width: 112, height: 30)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Rectangle().fill(dot).frame(width: 8, height: 8)
-            if state == "no", let onPurge {
-                AccountButton(label: "Sign in again", primary: true, action: onPurge)
-            } else if on {
-                if let onProfile { AccountButton(label: "Profile", width: nil, action: onProfile) }
-                AccountButton(label: "Sign out", action: onSignOut)
-            } else if let onSignIn {
-                AccountButton(label: signInLabel, primary: true, action: onSignIn)
-            } else {
-                Color.clear.frame(width: 112, height: 30)
+            .padding(.horizontal, 14)
+            .frame(height: 56)
+            if underWay, let flow, let vm {
+                SignInFlowPanel(service: service, flow: flow, tint: tint, vm: vm)
             }
         }
-        .padding(.horizontal, 14)
-        .frame(height: 56)
         .frame(maxWidth: .infinity)
         .background(Color(hex: 0x151515))
         .overlay(Rectangle().strokeBorder(Color(hex: 0x232323), lineWidth: 1))
+    }
+}
+
+/**
+ * The sign-in under way, inside its card: what to do (finish in the page that
+ * opened, a code to enter with Copy, the Jukebox password), or what went wrong
+ * with Try again. The card grows; nothing opens over the screen.
+ */
+private struct SignInFlowPanel: View {
+    let service: String
+    let flow: SignInFlow
+    let tint: Color
+    @ObservedObject var vm: MaroViewModel
+    @State private var password = ""
+
+    // Written out: the private @State would make the memberwise one private.
+    init(service: String, flow: SignInFlow, tint: Color, vm: MaroViewModel) {
+        self.service = service
+        self.flow = flow
+        self.tint = tint
+        self.vm = vm
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !flow.detail.isEmpty && flow.step != .connecting {
+                OmpText(flow.detail, size: Omp.TypeSize.secondary, color: flow.step == .failed ? Omp.danger : Omp.t2, maxLines: 4)
+            }
+            if !flow.code.isEmpty {
+                HStack(spacing: 10) {
+                    Text(flow.code)
+                        .font(Omp.font(Omp.TypeSize.code, bold: true, exact: true))
+                        .foregroundColor(tint)
+                        .textSelection(.enabled)
+                    AccountButton(label: "Copy", width: nil) {
+                        UIPasteboard.general.string = flow.code
+                        vm.showStatus("Code copied", "ok")
+                    }
+                }
+            }
+            if flow.step == .password {
+                HStack(spacing: 8) {
+                    OmpTextField(text: $password, placeholder: "Password", password: true, height: 30) { vm.jukeboxSignIn(password) }
+                    AccountButton(label: "Sign in", primary: true, width: nil) { vm.jukeboxSignIn(password) }
+                }
+            }
+            let again = !flow.url.isEmpty && (flow.step == .page || flow.step == .code)
+            if flow.step == .failed || again {
+                HStack(spacing: 8) {
+                    if flow.step == .failed {
+                        AccountButton(label: "Try again", primary: true, width: nil) { vm.retrySignIn(service) }
+                    }
+                    if again {
+                        AccountButton(label: flow.code.isEmpty ? "Open the page again" : "Open Google", width: nil) { vm.openUrl(flow.url) }
+                    }
+                }
+            }
+        }
+        .padding(.leading, 60)
+        .padding(.trailing, 14)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

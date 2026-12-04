@@ -222,3 +222,125 @@ enum QueueUndo {
         }
     }
 }
+
+/**
+ * Apple Music ("am") and Anghami ("ang") ids and pages, as every Jukebox app
+ * reads them (plans/apple-music-anghami.md; the desktop's websvc.rs). Ids are
+ * prefixed and `[A-Za-z0-9_-]` only: `am-<catalogId>`, `am-l-<libraryId>` (an
+ * upload only its owner has), `ang-<songId>`.
+ */
+enum WebSvcIds {
+    static let keys = ["am", "ang"]
+
+    static func validId(_ key: String, _ id: String) -> Bool {
+        guard id.hasPrefix(key + "-") else { return false }
+        let rest = id.dropFirst(key.count + 1)
+        guard !rest.isEmpty, rest != "undefined", rest.count <= 60 else { return false }
+        return rest.unicodeScalars.allSatisfy { c in
+            (c.value >= 48 && c.value <= 57) || (c.value >= 65 && c.value <= 90) || (c.value >= 97 && c.value <= 122) || c == "_" || c == "-"
+        }
+    }
+
+    /** The song's page on its service; "" for an upload only its owner has, or not one of theirs. */
+    static func songUrl(_ id: String) -> String {
+        if id.hasPrefix("am-l-") { return "" }
+        if validId("am", id) { return "https://music.apple.com/us/song/" + id.dropFirst(3) }
+        if validId("ang", id) { return "https://play.anghami.com/song/" + id.dropFirst(4) }
+        return ""
+    }
+
+    /** The name each service gives its liked list (`__liked__`). */
+    static func likedName(_ key: String) -> String { key == "am" ? "Favorite Songs" : "Likes" }
+
+    private static func text(_ v: Any?) -> String {
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return ""
+    }
+
+    private static func number(_ v: Any?) -> Double {
+        if let n = v as? NSNumber { return n.doubleValue }
+        if let s = v as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)) { return d }
+        return 0
+    }
+
+    private static func https(_ u: String) -> String { u.hasPrefix("https://") ? u : "" }
+
+    /**
+     * The reader's songs as the agreed Track shape (the snapshot's keys). The
+     * page is another company's: only rows of that shape come in, only https
+     * pictures, a twin only when it is a YouTube id, and the page's own link
+     * is never taken (the song's page is made from its id).
+     */
+    static func songRows(_ key: String, _ rows: [Any]) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for item in rows {
+            guard let x = item as? [String: Any] else { continue }
+            let id = text(x["id"]), title = text(x["title"])
+            guard validId(key, id), !title.isEmpty else { continue }
+            let video = text(x["videoId"])
+            let seconds = number(x["duration"])
+            var row: [String: Any] = [
+                "source": key, "id": id, "title": title,
+                "artist": text(x["artist"]), "album": text(x["album"]),
+                "duration": seconds.isFinite && seconds > 0 ? seconds : 0,
+                "art": https(text(x["art"])),
+                "videoId": video.count == 11 ? video : "",
+            ]
+            let isrc = text(x["isrc"])
+            if !isrc.isEmpty { row["isrc"] = isrc }
+            let url = songUrl(id)
+            if !url.isEmpty { row["url"] = url }
+            out.append(row)
+        }
+        return out
+    }
+
+    /** The reader's playlists as library rows: the liked list first, under the service's own name for it. */
+    static func playlistRows(_ key: String, _ rows: [Any]) -> [[String: Any]] {
+        var liked: [[String: Any]] = [], rest: [[String: Any]] = []
+        for item in rows {
+            guard let p = item as? [String: Any] else { continue }
+            let id = text(p["id"])
+            if id.isEmpty { continue }
+            let isLiked = id == "__liked__"
+            let name = isLiked ? likedName(key) : text(p["name"])
+            let owner = text(p["owner"])
+            var row: [String: Any] = [
+                "source": key, "id": id, "name": name.isEmpty ? "Playlist" : name,
+                "count": max(0, Int(number(p["count"]))),
+                "art": https(text(p["art"])),
+                "owner": owner.isEmpty ? "You" : owner, "browsable": true,
+            ]
+            if isLiked {
+                row["liked"] = true
+                liked.append(row)
+            } else {
+                rest.append(row)
+            }
+        }
+        return liked + rest
+    }
+
+    /** A reader script, not an error page or half a download. */
+    static func isReader(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.utf8.count < 512 << 10 && text.contains("window.__jbsvc") && !t.hasPrefix("<") && t.hasSuffix(";")
+    }
+
+    /** The song's own page on `key` from a search there: the first result `same` calls the same recording; "" when none (never a search link). */
+    static func pageFromSearch(_ key: String, ids: [String], same: (Int) -> Bool) -> String {
+        for (i, id) in ids.enumerated() where validId(key, id) && same(i) {
+            return songUrl(id)
+        }
+        return ""
+    }
+
+    /** The service a pasted link belongs to ("am", "ang"), or "". */
+    static func linkService(_ text: String) -> String {
+        guard let host = URL(string: text.trimmingCharacters(in: .whitespaces))?.host?.lowercased() else { return "" }
+        if host == "music.apple.com" || host.hasSuffix(".music.apple.com") { return "am" }
+        if host == "play.anghami.com" || host == "anghami.com" || host.hasSuffix(".anghami.com") { return "ang" }
+        return ""
+    }
+}
