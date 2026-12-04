@@ -75,3 +75,44 @@ final class MenuLogicTests: XCTestCase {
         XCTAssertEqual(cur, -1)
     }
 }
+
+/** The song menu's entries follow the song, never a fixed list. */
+final class SongMenuFactsTests: XCTestCase {
+    func testPlayNextAndAddToQueue() {
+        var f = SongMenuFacts()
+        XCTAssertEqual(f.playNext, .add)
+        XCTAssertTrue(f.addToQueue)
+        f.queued = true
+        XCTAssertEqual(f.playNext, .move, "a queued song moves up instead of being copied")
+        XCTAssertFalse(f.addToQueue)
+        f.next = true
+        XCTAssertEqual(f.playNext, .hidden, "already next")
+        f.next = false
+        f.current = true
+        XCTAssertEqual(f.playNext, .hidden, "the playing row")
+    }
+
+    func testServicesOnlyWhereTheSongIs() {
+        var f = SongMenuFacts(source: "spotify")
+        XCTAssertNil(f.found(["ytm", "spotify", "sc"]), "still looking")
+        XCTAssertTrue(f.checking)
+        f.links = ["spotify": "https://open.spotify.com/track/1", "ytm": "https://music.youtube.com/watch?v=x"]
+        XCTAssertEqual(f.found(["ytm", "youtube", "spotify", "sc"]), ["ytm", "spotify"], "no SoundCloud copy: no SoundCloud entry")
+        XCTAssertFalse(f.checking)
+    }
+
+    func testQualityAndRadioNeedARealCopy() {
+        var f = SongMenuFacts(source: "spotify")
+        XCTAssertNil(f.quality, "unknown until the lookup ends")
+        f.links = [:]
+        XCTAssertEqual(f.quality, false, "no YouTube copy: one quality, no choice")
+        XCTAssertEqual(f.radio, false)
+        f.spotifySignedIn = true
+        XCTAssertEqual(f.radio, true, "Spotify's own radio")
+        f = SongMenuFacts(source: "sc", youtubeKnown: true)
+        XCTAssertEqual(f.quality, false, "SoundCloud streams one quality")
+        f = SongMenuFacts(source: "ytm")
+        XCTAssertEqual(f.quality, true)
+        XCTAssertEqual(f.radio, true)
+    }
+}

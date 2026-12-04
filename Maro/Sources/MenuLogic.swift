@@ -151,6 +151,61 @@ struct PrepFacts {
     }
 }
 
+/**
+ * What the song menu knows about one song (Maro: "make the context menu
+ * actually SMART"): every entry shows from these, never from a fixed list.
+ * SongMenu.swift draws it; the rules live here so the test target checks them.
+ */
+struct SongMenuFacts {
+    var source = ""
+    var liked = false
+    /** In the queue the user is looking at. */
+    var queued = false
+    /** The playing row itself. */
+    var current = false
+    /** Already right after the playing row. */
+    var next = false
+    var onPhone = false
+    var artist = false
+    var album = false
+    /** The song has a cover key the server can choose again. */
+    var art = false
+    var fixingArt = false
+    var signedIn = true
+    /** A YouTube copy is already known (its video id), before any lookup. */
+    var youtubeKnown = false
+    var spotifySignedIn = false
+    /** Service key -> the song's own page there; nil while still looking. A search link is never in here. */
+    var links: [String: String]?
+
+    enum Next: Equatable { case hidden, add, move }
+
+    /** Hidden for the playing row and the one already next; a queued song moves up instead of being copied. */
+    var playNext: Next { current || next ? .hidden : queued ? .move : .add }
+    var addToQueue: Bool { !queued }
+    var checking: Bool { links == nil }
+
+    /** A YouTube copy: known, found, not there (false) or still looking (nil). */
+    var youtube: Bool? {
+        if youtubeKnown || source == "ytm" { return true }
+        return links.map { $0["ytm"] != nil }
+    }
+
+    /** Spotify's radio for a Spotify song, YouTube Music's from any YouTube copy. */
+    var radio: Bool? { source == "spotify" && spotifySignedIn ? true : youtube }
+
+    /**
+     * Quality only when there is a real choice: the four qualities come from
+     * a YouTube copy; a SoundCloud song has the one it streams.
+     */
+    var quality: Bool? { source == "sc" ? false : youtube }
+
+    /** The services with a real copy, in the given order; nil while still looking. */
+    func found(_ services: [String]) -> [String]? {
+        links.map { l in services.filter { l[$0] != nil } }
+    }
+}
+
 enum QueueUndo {
     /**
      * Put a removed row back at its place. `current` is the playing row: one

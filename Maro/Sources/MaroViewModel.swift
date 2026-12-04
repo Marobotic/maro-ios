@@ -3993,17 +3993,74 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * SoundCloud match.
      */
     func copyLink(_ t: Track, on service: String) {
-        Task { @MainActor in
-            let url = await linkOn(t, service)
-            let name = service == "youtube" ? "YouTube" : Omp.sourceLabel(service)
-            if url.isEmpty { return showStatus("No \(name) version of this song", "error") }
-            copyLink(url, name)
-        }
+        let name = Omp.sourceLabel(service)
+        guard let url = SongLinks.shared.links(t)?[service] else { return showStatus("No \(name) version of this song", "error") }
+        copyLink(url, name)
     }
 
     /** Share > Open in: the same page, opened there. */
     func openIn(_ t: Track, _ service: String) {
-        Task { @MainActor in openUrl(await linkOn(t, service)) }
+        guard let url = SongLinks.shared.links(t)?[service] else {
+            return showStatus("No \(Omp.sourceLabel(service)) version of this song", "error")
+        }
+        openUrl(url)
+    }
+
+    /** The menus' lookups of one song's YouTube twin, shared by YouTube Music and YouTube. */
+    private var twinAsks: [String: Task<String, Never>] = [:]
+
+    /**
+     * The song's YouTube video id: its own, the one already known, else the
+     * same recording found on YouTube Music (Match.sameSong; the first hit is
+     * not good enough). "" when there is none.
+     */
+    func youtubeTwin(_ t: Track) async -> String {
+        let known = videoIdOf(t).ifEmpty(t.source == "ytm" ? t.id : "")
+        if !known.isEmpty || t.title.isBlank { return known }
+        let key = t.source + ":" + t.id
+        if let ask = twinAsks[key] { return await ask.value }
+        let ask = Task { @MainActor () -> String in
+            let artist = Omp.plainText(String(t.artist.split(separator: ",").first ?? ""))
+            let found = await YouTubeDirect.shared.search([Omp.plainText(t.title), artist].filter { !$0.isEmpty }.joined(separator: " "))
+            return found.first(where: { Match.sameSong($0, t) })?.id ?? ""
+        }
+        twinAsks[key] = ask
+        return await ask.value
+    }
+
+    /** The song's Spotify track id: its own, else the same recording found on Spotify (signed in here). */
+    func spotifyTwin(_ t: Track) async -> String {
+        if t.source == "spotify" { return t.id.ifEmpty(t.sourceId) }
+        guard Spotify.shared.hasLogin, !t.title.isBlank else { return "" }
+        Spotify.shared.start()
+        // Its helper is still connecting: a few seconds, not a refusal.
+        for _ in 0..<12 where !Spotify.shared.ready { await sleep(seconds: 0.5) }
+        let artist = Omp.plainText(String(t.artist.split(separator: ",").first ?? ""))
+        let found = await Spotify.shared.search([Omp.plainText(t.title), artist].filter { !$0.isEmpty }.joined(separator: " "))
+        return found.first(where: { Match.sameSong($0, t) })?.id ?? ""
+    }
+
+    /** Where the song menu stands on this song: its queue place, what is known of it, its links. */
+    func menuFacts(_ t: Track) -> SongMenuFacts {
+        let queue = isPhone ? state.localQueue : state.queue
+        let index = isPhone ? state.localQueueIndex : state.queueIndex
+        let at = t.id.isEmpty || jamFollow ? nil : queue.firstIndex { $0.id == t.id }
+        return SongMenuFacts(
+            source: t.source,
+            liked: state.isLiked(t),
+            queued: at != nil,
+            current: at != nil && at == index,
+            next: at != nil && at == index + 1,
+            onPhone: isDownloaded(t),
+            artist: !t.artistNames.isEmpty || !t.artistId.isEmpty,
+            album: !t.album.isBlank || !t.albumId.isEmpty,
+            art: !t.artKey.isEmpty,
+            fixingArt: state.artworkProgress[t.artKey] != nil,
+            signedIn: state.signedIn,
+            youtubeKnown: !videoIdOf(t).isEmpty,
+            spotifySignedIn: Spotify.shared.hasLogin,
+            links: SongLinks.shared.links(t)
+        )
     }
 
     /** Jukebox's own page for the song: a YouTube song by its id, another by its YouTube twin's. */

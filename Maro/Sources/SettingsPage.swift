@@ -107,7 +107,6 @@ struct SettingsPage: View {
 
     @ViewBuilder private var playback: some View {
         SettingsHead(label: "Playback").id("playback")
-        SettingsChoice(label: "Preferred source", value: state.playbackSource, options: Omp.sourceOptions) { vm.setPlaybackSource($0) }
         PlaybackDeviceRow()
         SettingsAction(label: "This phone's name", value: state.deviceName, action: "Rename") {
             present(.name(title: "Device name", placeholder: Omp.defaultPhoneName, confirm: "Save", initial: state.deviceName) { vm.setDeviceName($0) })
@@ -129,9 +128,11 @@ struct SettingsPage: View {
 
     @ViewBuilder private var quality: some View {
         SettingsHead(label: "Quality")
+        // The preferred source sits with the qualities it decides (Maro), named by them.
+        SettingsChoice(label: "Preferred source", value: state.playbackSource, options: Omp.sourceOptions) { vm.setPlaybackSource($0) }
         SettingsChoice(label: "Streaming", value: state.quality, options: Omp.streamQualityOptions) { vm.setQuality("stream", $0) }
         SettingsChoice(label: "Downloads", value: state.downloadQuality, options: Omp.qualityOptions) { vm.setQuality("download", $0) }
-        SettingsNote("Streaming at Spotify 320 kbps plays from Spotify, falling back to YouTube's best. Downloads only ever come from YouTube; offline, saved songs play.")
+        SettingsNote("Streaming at 320 kbps falls back to the best copy below it when a song has no 320 kbps one. Downloads go up to 256 kbps; offline, saved songs play.")
     }
 
     /** The same count the Library row and the playlist header show (UiState.countFor). */

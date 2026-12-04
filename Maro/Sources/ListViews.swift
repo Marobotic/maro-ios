@@ -331,17 +331,42 @@ private struct PlaylistsView: View {
     let state: UiState
     @ObservedObject var vm: MaroViewModel
     @AppStorage("jb.libSort") private var sort = "recent"
+    /** The folded sections, "spotify,local": kept across launches, as Android's "collapsedSections". */
+    @AppStorage("collapsedSections") private var foldedRaw = ""
 
+    private var folded: Set<String> { Set(foldedRaw.split(separator: ",").map(String.init)) }
+
+    private func toggle(_ source: String) {
+        var now = folded
+        if now.contains(source) { now.remove(source) } else { now.insert(source) }
+        withAnimation(.easeOut(duration: 0.16)) { foldedRaw = now.sorted().joined(separator: ",") }
+    }
+
+    /**
+     * Liked Songs pinned on top, then each source's header and - unless it is
+     * folded - its playlists, sorted within the section (the desktop's
+     * flatLibrary). A row belongs to the header above it.
+     */
     private var rows: [LibraryRow] {
-        let all = state.library.filter { !$0.isHeader }
-        let pinned = all.filter { $0.source == "liked" }
-        var rest = all.filter { $0.source != "liked" }
-        if sort == "az" {
-            rest.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        } else if sort == "size" {
-            rest.sort { state.countFor($0) > state.countFor($1) }
+        var sections: [String: [LibraryRow]] = [:]
+        var section = ""
+        for row in state.library {
+            if row.isHeader { section = row.source } else { sections[section, default: []].append(row) }
         }
-        return pinned + rest
+        var out = sections["liked"] ?? []
+        let shut = folded
+        for (key, _) in Sync.librarySections {
+            guard var rest = sections[key], !rest.isEmpty,
+                  let head = state.library.first(where: { $0.isHeader && $0.source == key }) else { continue }
+            if sort == "az" {
+                rest.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            } else if sort == "size" {
+                rest.sort { state.countFor($0) > state.countFor($1) }
+            }
+            out.append(head)
+            if !shut.contains(key) { out += rest }
+        }
+        return out
     }
 
     var body: some View {
@@ -349,9 +374,10 @@ private struct PlaylistsView: View {
             PlaylistDetail(row: row, state: state, vm: vm).id(row.source + ":" + row.id)
         } else {
             let list = rows
+            let total = state.playlists.count
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    OmpText("\(list.count) \(list.count == 1 ? "playlist" : "playlists")", size: 12, color: Omp.t2)
+                    OmpText("\(total) \(total == 1 ? "playlist" : "playlists")", size: 12, color: Omp.t2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: 4) {
                         ForEach(librarySorts, id: \.0) { option in
@@ -369,8 +395,12 @@ private struct PlaylistsView: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(list, id: \.self) { row in
-                                LibraryRowView(row: row, state: state, vm: vm, job: state.downloadOf(row)) {
-                                    present(playlistMenu(row))
+                                if row.isHeader {
+                                    LibrarySectionHeader(row: row, folded: folded.contains(row.source)) { toggle(row.source) }
+                                } else {
+                                    LibraryRowView(row: row, state: state, vm: vm, job: state.downloadOf(row)) {
+                                        present(playlistMenu(row))
+                                    }
                                 }
                             }
                             CreatePlaylistRow {
@@ -512,6 +542,35 @@ private struct LibraryRowView: View {
         .onLongPressGesture(perform: onMenu)
         // Artwork lands in the background as soon as the row shows, and stays on disk.
         .task(id: row) { if LikedLook.of(row) == nil { vm.prefetchArt(row.art.ifBlank(row.id)) } }
+    }
+}
+
+/**
+ * A library section's header (Android's HeaderRow, the desktop's lib-head):
+ * the chevron turns down when open, the source's name, its playlist count.
+ * A tap folds or unfolds it.
+ */
+private struct LibrarySectionHeader: View {
+    let row: LibraryRow
+    let folded: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 8) {
+                Icon(.chevronRight, size: 12, color: Omp.t3)
+                    .rotationEffect(.degrees(folded ? 0 : 90))
+                    .animation(.easeOut(duration: 0.16), value: folded)
+                OmpText(row.label.uppercased(), size: 10.5, color: Omp.t2, bold: true)
+                Spacer(minLength: 0)
+                OmpText("\(row.count)", size: 10.5, color: Omp.t3)
+            }
+            .padding(.horizontal, 4)
+            .frame(height: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel((folded ? "Show " : "Hide ") + row.label + " playlists")
     }
 }
 

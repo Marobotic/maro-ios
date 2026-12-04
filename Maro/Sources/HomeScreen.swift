@@ -63,8 +63,11 @@ enum OmpDialog: Identifiable {
     }
 
     case menu(title: String, items: [Item])
-    /** A song's menu: its cover, title and artist on top. */
-    case songMenu(track: Track, items: [Item])
+    /**
+     * A song's menu: its cover, title and artist on top. Live: its rows are
+     * built again as the song's state and its links change.
+     */
+    case songMenu(track: Track, vm: MaroViewModel, items: () -> [Item])
     /** The song menu's Quality list: live, it follows what is being saved. */
     case songQuality(track: Track, vm: MaroViewModel, back: Item, present: (OmpDialog?) -> Void)
     case name(title: String, placeholder: String, confirm: String, initial: String, onConfirm: (String) -> Void)
@@ -76,7 +79,7 @@ enum OmpDialog: Identifiable {
     var id: String {
         switch self {
         case .menu(let t, _): return "menu:" + t
-        case .songMenu(let t, _): return "song:" + t.source + ":" + t.id
+        case .songMenu(let t, _, _): return "song:" + t.source + ":" + t.id
         case .songQuality(let t, _, _, _): return "song:" + t.source + ":" + t.id
         case .name(let t, _, _, _, _): return "name:" + t
         case .confirm(let m, _, _): return "confirm:" + m
@@ -721,8 +724,9 @@ private struct DialogView: View {
                     .padding(.bottom, 10)
                     .frame(minHeight: 36, alignment: .leading)
             } items: { items }
-        case .songMenu(let track, let items):
-            menuBox { songHead(track) } items: { items }
+        case .songMenu(let track, let vm, let items):
+            // Built again whenever the song's state or its links change.
+            LiveMenu(vm: vm, links: SongLinks.shared) { menuBox { songHead(track) } items: { items() } }
         case .songQuality(let track, let vm, let back, let present):
             menuBox { songHead(track) } items: { [back] } more: { QualityRows(track: track, vm: vm, present: present) }
         case .name(let title, let placeholder, let confirm, _, let onConfirm):
@@ -866,6 +870,15 @@ private struct DialogView: View {
             .overlay(Rectangle().strokeBorder(Omp.themeAccent, lineWidth: 1))
             .shadow(color: .black.opacity(0.72), radius: 25, y: 18)
     }
+}
+
+/** Draws its content again whenever the app's state or the song links change. */
+private struct LiveMenu<Content: View>: View {
+    @ObservedObject var vm: MaroViewModel
+    @ObservedObject var links: SongLinks
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
 }
 
 /** A menu row lights up in the accent while pressed. */

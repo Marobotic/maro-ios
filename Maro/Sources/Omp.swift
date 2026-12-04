@@ -204,6 +204,8 @@ enum Omp {
         case "ytm": return "YouTube Music"
         case "sc": return "SoundCloud"
         case "youtube": return "YouTube"
+        case "am": return "Apple Music"
+        case "ang": return "Anghami"
         default: return src.isBlank ? "Queue" : src
         }
     }
@@ -247,15 +249,21 @@ enum Omp {
         ("max", "Very high  ·  up to 256 kbps"),
     ]
 
-    /// Streaming has one tier more: Spotify at 320, YouTube's best as the fallback.
-    static let streamQualityOptions: [(String, String)] = qualityOptions + [("spotify", "Spotify  ·  320 kbps")]
+    /// Streaming has one tier more: 320 kbps, the best below it as the fallback.
+    static let streamQualityOptions: [(String, String)] = qualityOptions + [("spotify", "320 kbps")]
 
-    // Services in the one order: YouTube, Spotify, SoundCloud.
+    /**
+     * Named by what each one delivers, never by the service (Maro), best
+     * first. The keys stay the services', as the account stores them.
+     * SoundCloud's best is its 160 kbps AAC stream (SoundCloud.bitrate). No
+     * "Lossless": an Apple Music song plays as its YouTube twin, so it would
+     * not be real.
+     */
     static let sourceOptions: [(String, String)] = [
-        ("auto", "Whichever is available"),
-        ("ytm", "Prefer YouTube Music"),
-        ("spotify", "Prefer Spotify  ·  320 kbps"),
-        ("sc", "Prefer SoundCloud"),
+        ("auto", "Best available"),
+        ("spotify", "320 kbps"),
+        ("ytm", "256 kbps"),
+        ("sc", "160 kbps"),
     ]
 
     static func fmtTime(_ seconds: Double) -> String {

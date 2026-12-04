@@ -616,10 +616,18 @@ enum Sync {
     }
 
     /**
-     * Flatten the library dict {"liked":[...],"spotify":[...],"ytm":[...],
-     * "sc":[...], "local":[...]} into header rows + playlist rows, in the
-     * same order the panel's flattenLibrary uses: Liked, Spotify, YouTube
-     * Music, SoundCloud, My Playlists.
+     * The library's folding sections after Liked Songs, in the desktop's
+     * order (LIB_SECTIONS): the account's own playlists are "Jukebox".
+     */
+    static let librarySections: [(key: String, label: String)] = [
+        ("local", "Jukebox"), ("spotify", "Spotify"), ("ytm", "YouTube Music"),
+        ("sc", "SoundCloud"), ("am", "Apple Music"), ("ang", "Anghami"),
+    ]
+
+    /**
+     * Flatten the library dict {"liked":[...],"local":[...],"spotify":[...],
+     * "ytm":[...], "sc":[...], "am":[...], "ang":[...]} into header rows +
+     * playlist rows: Liked, then librarySections.
      */
     static func library(_ dict: JSON?) -> [LibraryRow] {
         guard let dict else { return [] }
@@ -651,10 +659,7 @@ enum Sync {
             out += rows
         }
         group("liked", "Liked")
-        group("spotify", "Spotify")
-        group("ytm", "YouTube Music")
-        group("sc", "SoundCloud")
-        group("local", "My Playlists")
+        for section in librarySections { group(section.key, section.label) }
         return out
     }
 
