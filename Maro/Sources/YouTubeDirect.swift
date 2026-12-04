@@ -28,6 +28,8 @@ actor YouTubeDirect {
         let codec: String
         let expires: Double
         var itag = 0
+        /** The video's own length in seconds (the format's, else the video's); 0 when YouTube states none. */
+        var duration: Double = 0
     }
 
     static let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
@@ -186,7 +188,10 @@ actor YouTubeDirect {
         var expires = Date().timeIntervalSince1970 + 3600
         if let r = best.str("url").range(of: #"[?&]expire=(\d+)"#, options: .regularExpression),
            let n = Double(best.str("url")[r].split(separator: "=").last ?? "") { expires = n }
-        let stream = Stream(url: url, kbps: Int((Double(bps) / 1000).rounded()), codec: "aac", expires: expires, itag: best["itag"] as? Int ?? 0)
+        let ms = Double(best.str("approxDurationMs")) ?? 0
+        let length = ms > 0 ? ms / 1000 : (Double(data.obj("videoDetails")?.str("lengthSeconds") ?? "") ?? 0)
+        let stream = Stream(url: url, kbps: Int((Double(bps) / 1000).rounded()), codec: "aac", expires: expires,
+                            itag: best["itag"] as? Int ?? 0, duration: length)
         cache[videoId] = stream
         if cache.count > 200 { cache.removeAll() }
         return stream

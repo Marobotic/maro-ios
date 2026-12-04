@@ -117,6 +117,15 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     private static let spotifyRest: Double = 180
     /** A stand-in copy may differ from the song by this much (or 4 %), no more: else it is another recording. */
     private static let copySlack: Double = 8
+    /**
+     * Stored copies' real lengths by video id (the server's bytes over its
+     * measured rate; kept across starts, a video's length never changes), and
+     * saved files' by "file:<path>" (this run only).
+     */
+    private lazy var copySeconds: [String: Double] = (prefs.dictionary(forKey: "copySeconds") as? [String: Double]) ?? [:]
+    /** How many wrong copies this song (its tag) refused: two other ways, then it is skipped. */
+    private var copyRefusedTag = 0
+    private var copyRefusals = 0
 
     // Which YouTube video plays each track, and what the droplet and phone hold.
     private var trackMap: [String: String] = [:]
@@ -590,6 +599,92 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         rejectedCopies.insert("\(t.id)|\(videoId)")
         if trackMap[t.id] == videoId { trackMap.removeValue(forKey: t.id) }
         prefs.set(Array(rejectedCopies), forKey: "rejectedCopies")
+    }
+
+    private func isRejected(_ t: Track, _ videoId: String) -> Bool {
+        !videoId.isEmpty && rejectedCopies.contains("\(t.id)|\(videoId)")
+    }
+
+    /**
+     * `videoId` plays as a stand-in for `t`, not as its own stream: the copy of
+     * another service's song, or a YouTube song's twin. A YouTube song playing
+     * its own video is the song whatever its length.
+     */
+    private func isStandIn(_ t: Track, _ videoId: String) -> Bool {
+        !videoId.isEmpty && !(t.source == "ytm" && videoId == t.id)
+    }
+
+    /** The server's stored copy's real length (0: unknown), asked once per video. */
+    private func serverCopySeconds(_ videoId: String) async -> Double {
+        if let known = copySeconds[videoId] { return known }
+        guard let tiers = await client.audioTiers(videoId) else { return 0 }
+        let s = CopyLength.serverSeconds(tiers)
+        if s > 0 {
+            copySeconds[videoId] = s
+            let kept = copySeconds.filter { !$0.key.hasPrefix("file:") }
+            if kept.count <= 4000 { prefs.set(kept, forKey: "copySeconds") }
+        }
+        return s
+    }
+
+    /** A saved file's own length, read precisely from the file (0: unknown). */
+    private func fileSeconds(_ file: URL) async -> Double {
+        let key = "file:" + file.path
+        if let known = copySeconds[key] { return known }
+        let asset = AVURLAsset(url: file, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let d = try? await asset.load(.duration).seconds, d.isFinite, d > 0 else { return 0 }
+        copySeconds[key] = d
+        return d
+    }
+
+    /** `work`'s answer, or `fallback` when it takes longer than `seconds`. */
+    private func within<T: Sendable>(_ seconds: Double, _ fallback: T, _ work: @escaping @Sendable @MainActor () async -> T) async -> T {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await work() }
+            group.addTask { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? fallback
+        }
+    }
+
+    /**
+     * A copy of another length is not this song: one log line, the copy is
+     * remembered as wrong for it, and the song plays from its own source -
+     * SoundCloud's stream for a SoundCloud song, Spotify for a Spotify song
+     * when its player is up, else the usual way without that video (a
+     * YouTube Music match of the same length, or the server's). Never the
+     * same copy again, and after two refusals the song is skipped.
+     */
+    private func refuseCopy(_ t: Track, _ videoId: String, got: Double, from: String, tag: Int) {
+        guard tag == playTag else { return }
+        phone.stop()
+        rejectCopy(t, videoId)
+        playVideoId = ""
+        startedTag = 0
+        resumingAt = -1
+        if copyRefusedTag != tag {
+            copyRefusedTag = tag
+            copyRefusals = 0
+        }
+        copyRefusals += 1
+        let line = CopyLength.refusal(videoId: videoId, got: got, want: t.duration, from: from)
+        let details = "\(t.source):\(t.id) \u{B7} video \(videoId) \u{B7} route \(routeLabel()) \u{B7} remembered as wrong for this song"
+        if copyRefusals > 2 {
+            failVisibly("Not playing \(t.title): no copy of its length", line + "; no other copy of the song's length - skipped", t, routeSource(), details: details)
+            return skipCurrent()
+        }
+        if t.source == "sc" && playRoute != "soundcloud" {
+            pWarn(line + "; playing it from SoundCloud instead", t, routeSource(), details: details)
+            playRoute = "soundcloud"
+            return playSoundCloud(t, tag: tag, fallback: nil)
+        }
+        if t.source == "spotify" && playRoute != "spotify" && Spotify.shared.hasLogin && spotifyCanStart() {
+            pWarn(line + "; playing it from Spotify instead", t, routeSource(), details: details)
+            return playSpotifyHere(t, tag: tag)
+        }
+        pWarn(line + "; finding the song's own copy without that video", t, routeSource(), details: details)
+        playYouTubeInstead(t.with(videoId: ""), tag: tag)
     }
 
     private func loadDeviceState() async {
@@ -1539,7 +1634,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         switch job.purpose {
         case .play(let tag):
             if tag != playTag || startedTag == tag { return }
-            if ready {
+            if ready && isRejected(job.track, videoId) {
+                // The server found the very copy refused as another recording.
+                failVisibly("Not playing \(job.track.title): no copy of its length",
+                            "The server's copy is video \(videoId), already refused as another recording of this song; skipped",
+                            job.track, "jukebox", details: "\(job.track.source):\(job.track.id) \u{B7} video \(videoId)")
+                skipCurrent()
+            } else if ready {
                 playRoute = "engine"
                 pInfo("The server has a copy now", job.track, "jukebox", details: "video \(videoId)")
                 playStreamAtTier(videoId, tag: tag, duration: job.track.duration)
@@ -1731,19 +1832,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             playSoundCloud(track, tag: tag, fallback: nil)
         } else if let file = localFiles[videoId] ?? keptFiles[videoId], FileManager.default.fileExists(atPath: file.path) {
             playRoute = "file"
-            playVideoId = videoId
-            // Played now: the last a limit on songs on disk lets go.
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
-            // Its size over its length: which stored copy it is, not the rate shown.
-            let bytes = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.doubleValue ?? 0
-            let kbps = track.duration > 1 ? Int(bytes * 8 / track.duration / 1000) : 0
-            pInfo("Source: phone copy \u{2014} saved on this phone", track, "jukebox",
-                  details: "file \(file.lastPathComponent) \u{B7} \(Omp.fmtBytes(Int64(bytes))) \u{B7} video \(videoId)")
-            // Saved from one of the droplet's copies: the one of the same rate.
-            var copy = ""
-            if let v = AudioCache.variant(videoId), abs(v.kbps - kbps) < 20, v.name.contains(".") { copy = v.name }
-            setSounding(videoId, copy: copy, declared: kbps)
-            phone.playFile(file, tag: tag, duration: track.duration)
+            checkedFile(file, videoId, track, tag: tag) { [weak self] in self?.playSaved(file, videoId, track, tag: tag) }
         } else if track.source == "spotify" && Spotify.shared.hasLogin {
             let connecting = !Spotify.shared.ready && uptime() >= spotifyRestUntil
             if spotifyCanStart() {
@@ -1767,6 +1856,57 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         } else {
             pInfo("Source: YouTube Music search \u{2014} no YouTube copy known yet", track, "ytm")
             playYouTubeInstead(track, tag: tag, searchOnly: true)
+        }
+    }
+
+    /** The copy of `videoId` saved on this phone, as `track`. */
+    private func playSaved(_ file: URL, _ videoId: String, _ track: Track, tag: Int) {
+        guard tag == playTag else { return }
+        playRoute = "file"
+        playVideoId = videoId
+        // Played now: the last a limit on songs on disk lets go.
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+        // Its size over its length: which stored copy it is, not the rate shown.
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.doubleValue ?? 0
+        let kbps = track.duration > 1 ? Int(bytes * 8 / track.duration / 1000) : 0
+        pInfo("Source: phone copy \u{2014} saved on this phone", track, "jukebox",
+              details: "file \(file.lastPathComponent) \u{B7} \(Omp.fmtBytes(Int64(bytes))) \u{B7} video \(videoId)")
+        // Saved from one of the droplet's copies: the one of the same rate.
+        var copy = ""
+        if let v = AudioCache.variant(videoId), abs(v.kbps - kbps) < 20, v.name.contains(".") { copy = v.name }
+        setSounding(videoId, copy: copy, declared: kbps)
+        phone.playFile(file, tag: tag, duration: track.duration)
+    }
+
+    /**
+     * A saved copy standing in for `track` plays (`play`) only when it is the
+     * song's length; else it is refused and the song goes its own way. The
+     * server's measure of that video is trusted both ways; without it (offline)
+     * the file's own length, read here, only when it is too short: AVFoundation
+     * may read a fragmented file as longer than it is, never shorter. Each
+     * takes a moment at most; unknown plays as before.
+     */
+    private func checkedFile(_ file: URL, _ videoId: String, _ track: Track, tag: Int, play: @escaping () -> Void) {
+        guard isStandIn(track, videoId) && track.duration > 0 else { return play() }
+        let want = track.duration
+        func decide(server: Double, file local: Double) {
+            guard tag == playTag else { return }
+            if server > 0 {
+                if CopyLength.fits(want: want, got: server) { return play() }
+                return refuseCopy(track, videoId, got: server, from: "the server's measure of the copy saved here", tag: tag)
+            }
+            if CopyLength.endedEarly(want: want, at: local) {
+                return refuseCopy(track, videoId, got: local, from: "the copy saved on this phone", tag: tag)
+            }
+            play()
+        }
+        if let known = copySeconds[videoId] { return decide(server: known, file: 0) }
+        let online = state.online
+        Task { @MainActor in
+            var server = 0.0, local = 0.0
+            if online { server = await within(1.5, 0.0) { [weak self] in await self?.serverCopySeconds(videoId) ?? 0 } }
+            if server == 0 { local = await within(1.5, 0.0) { [weak self] in await self?.fileSeconds(file) ?? 0 } }
+            decide(server: server, file: local)
         }
     }
 
@@ -1824,6 +1964,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             do {
                 let stream = try await YouTubeDirect.shared.audio(videoId)
                 guard tag == playTag else { return }
+                // A stand-in's video must be the song's length (YouTube states it).
+                if isStandIn(track, videoId) && !CopyLength.fits(want: track.duration, got: stream.duration) {
+                    return refuseCopy(track, videoId, got: stream.duration, from: "YouTube's own length", tag: tag)
+                }
                 let copy = "yt:" + videoId
                 playVideoId = videoId
                 let expires = Date(timeIntervalSince1970: stream.expires).formatted(date: .omitted, time: .shortened)
@@ -1938,7 +2082,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             let searched = vid.isEmpty
             if vid.isEmpty {
                 let found = await YouTubeDirect.shared.search("\(track.title) \(track.artist.split(separator: ",").first.map(String.init) ?? "")")
-                vid = found.first(where: { Match.sameSong($0, track) })?.id ?? ""
+                // Never a video already refused as another recording of this song.
+                vid = found.first(where: { Match.sameSong($0, track) && !isRejected(track, $0.id) })?.id ?? ""
             }
             guard tag == playTag else { return }
             if vid.isEmpty {
@@ -2097,6 +2242,35 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                   state.localTrack, "jukebox", details: "video \(videoId) \u{B7} copy \(copy.isEmpty ? "original" : copy)")
             setSounding(videoId, copy: copy, declared: v?.kbps ?? 0)
             phone.playStream(videoId, tag: tag, duration: duration, at: start, play: play)
+        }
+        // A stand-in's stored copy must be the song's length (the server's
+        // bytes over its measured rate): else it is another recording.
+        let song = state.localTrack
+        let checked = song.map { isStandIn($0, videoId) && $0.duration > 0 } ?? false
+        func wrong(_ got: Double) -> Bool {
+            guard checked, let t = song, !CopyLength.fits(want: t.duration, got: got) else { return false }
+            refuseCopy(t, videoId, got: got, from: "the server's stored copy", tag: tag)
+            return true
+        }
+        if checked, let known = copySeconds[videoId], wrong(known) { return }
+        if checked && copySeconds[videoId] == nil {
+            Task { @MainActor in
+                let needVariant = AudioCache.variant(videoId) == nil
+                let ask = Task { @MainActor in if needVariant { await AudioCache.lookup([videoId]) } }
+                // At most a moment for the length; unknown plays as before
+                // (the player's own length is checked once it starts).
+                let got = await within(2, 0.0) { [weak self] in await self?.serverCopySeconds(videoId) ?? 0 }
+                await within(0.5, ()) { await ask.value }
+                guard tag == playTag else { return }
+                if wrong(got) { return }
+                go()
+                if got == 0 {
+                    // Answered late: still refused if it is another length.
+                    let late = await serverCopySeconds(videoId)
+                    if tag == playTag && playVideoId == videoId { _ = wrong(late) }
+                }
+            }
+            return
         }
         if AudioCache.variant(videoId) != nil { return go() }
         Task { @MainActor in
@@ -2351,29 +2525,12 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let ownVideo = track0.map { $0.source == "ytm" && (playVideoId.isEmpty || playVideoId == $0.id) } ?? true
         if let t = track0, !playVideoId.isEmpty, !ownVideo, media > 0, t.duration > 1 {
             let want = t.duration, got = media
+            // (Stricter than CopyLength's 10 s / 10 % in this direction: a copy
+            // clearly shorter by the player's own reading is another recording.)
             if want - got > max(Self.copySlack, want * 0.04) {
-                let vid = playVideoId
-                phone.stop()
-                rejectCopy(t, vid)
-                failVisibly("Not playing \(t.title): the copy found is a different recording",
-                            "Wrong copy refused: video \(vid) is \(Omp.fmtTime(got)) long, the song is \(Omp.fmtTime(want)) (\(routeLabel())); not playing a different song",
-                            t, routeSource(),
-                            details: "copy \(routeLabel()) \u{B7} video \(vid) \u{B7} -\(Omp.fmtTime(want - got)) \u{B7} matched by title only (server search or saved map); remembered as wrong for \(t.source):\(t.id)")
-                if retriedTag != tag && t.source == "sc" && playRoute != "soundcloud" {
-                    // Offline stand-in for a SoundCloud song: try its own stream.
-                    retriedTag = tag
-                    playRoute = "soundcloud"
-                    playSoundCloud(t, tag: tag, fallback: nil)
-                    return
-                }
-                if retriedTag != tag && t.source != "sc" {
-                    // Another way to the same recording: YouTube Music matched by title, artist and length.
-                    retriedTag = tag
-                    playYouTubeInstead(t.with(videoId: ""), tag: tag, searchOnly: true)
-                    return
-                }
-                skipCurrent()
-                return
+                // Its own source next (SoundCloud's stream, Spotify), else the
+                // usual way without this video; never this copy again.
+                return refuseCopy(t, playVideoId, got: got, from: "the player's reading of \(routeLabel())", tag: tag)
             }
         }
         startedTag = tag
@@ -2468,6 +2625,19 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     func onEnded() { advance(auto: true) }
 
     /**
+     * A stand-in copy ran out well before the song's length: it is another,
+     * shorter recording. Playing it again would only end early again (a 234 s
+     * song looped a different 200 s one), so it is refused and the song plays
+     * from its own source. A song's own stream ending early ends as usual.
+     */
+    func onEndedEarly(tag: Int, at: Double) -> Bool {
+        guard tag == playTag, let t = state.localTrack, t.duration > 0,
+              !playVideoId.isEmpty, isStandIn(t, playVideoId) else { return false }
+        refuseCopy(t, playVideoId, got: at, from: "it ran out at \(Omp.fmtTime(at))", tag: tag)
+        return true
+    }
+
+    /**
      * A song that cannot play must not hold the queue hostage: after one
      * engine-assisted retry the player moves on to the next track. Consecutive
      * misses are capped so a queue of broken songs ends quietly.
@@ -2554,8 +2724,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                                                    transfer: Transfers.shared.open(track.title.ifBlank(videoId), sub: track.artist, queued: false, auto: true))
                     guard tag == playTag, startedTag != tag else { return }
                     if saved, let file = localFiles[videoId] {
-                        playVideoId = videoId
-                        phone.playFile(file, tag: tag, duration: track.duration)
+                        checkedFile(file, videoId, track, tag: tag) { [weak self] in
+                            guard let self, tag == self.playTag else { return }
+                            self.playVideoId = videoId
+                            self.phone.playFile(file, tag: tag, duration: track.duration)
+                        }
                     } else {
                         playRoute = "engine"
                         requestCloud(track.with(videoId: videoId), .play(tag: tag))

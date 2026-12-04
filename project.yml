@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.5.8"
-    CURRENT_PROJECT_VERSION: "58"
+    MARKETING_VERSION: "0.5.9"
+    CURRENT_PROJECT_VERSION: "59"
 targets:
   Maro:
     type: application
@@ -95,6 +95,8 @@ targets:
       - path: Maro/Sources/JoinedStream.swift
       - path: Maro/Sources/RateMeter.swift
       - path: Maro/Sources/StreamLoader.swift
+      # A stand-in copy of another length is another recording.
+      - path: Maro/Sources/CopyLength.swift
       - path: MaroTests
     settings:
       base:

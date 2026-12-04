@@ -307,6 +307,12 @@ protocol PhonePlayerEvents: AnyObject {
     func onProgress(position: Double, duration: Double, playing: Bool)
     func onStarted(tag: Int)
     func onEnded()
+    /**
+     * The file ran out at `at` seconds, well short of the song's length
+     * (CopyLength.endedEarly). True when the view model takes it as a wrong
+     * copy and plays the song another way; false: the usual end.
+     */
+    func onEndedEarly(tag: Int, at: Double) -> Bool
     func onFailed(tag: Int, notOnServer: Bool, message: String, details: String)
     /**
      * A song that had started stopped making progress: stalled, or "playing"
@@ -682,9 +688,15 @@ final class PhonePlayer {
         wantsToPlay = play
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
-        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] note in
+            let ranTo = (note.object as? AVPlayerItem)?.currentTime().seconds ?? 0
             MainActor.assumeIsolated {
                 guard let self, self.tag == tag else { return }
+                // A copy that ran out well before the song's length is another,
+                // shorter recording: the view model plays the song another way
+                // (it stops this player, the staged next song with it).
+                if CopyLength.endedEarly(want: self.expected, at: ranTo),
+                   self.events?.onEndedEarly(tag: tag, at: ranTo) == true { return }
                 // A staged song follows by itself (currentItemChanged adopts it).
                 if self.staged != nil { return }
                 self.events?.onEnded()
