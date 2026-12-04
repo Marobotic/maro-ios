@@ -790,6 +790,10 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     private var lastPublishedAt: Double = 0
     private var lastPublishedPlaying = false
     private var publishedOnce = false
+    /// The server's queueRev for the queue this phone last sent. A reply with
+    /// another rev means the server holds some other device's queue, so this
+    /// phone's queue goes again: a jam's guests follow it by index.
+    private var ownQueueRev = -1
 
     /** Another live device holds the shared player (`PlayerOwner`); a gone owner holds nothing. */
     private var otherDeviceHoldsPlayer: Bool {
@@ -1059,7 +1063,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let pos = progress.at(now)
         let key: [AnyHashable] = [s.localQueueIndex, s.localPlaying, s.localShuffle, s.localRepeat, s.volume, s.localQueueName,
                                   s.audioVideoId, s.audioCopy]
-        let queueChanged = !publishedOnce || lastPublishedQueue != s.localQueue
+        let queueChanged = !publishedOnce || lastPublishedQueue != s.localQueue || ownQueueRev < 0
         let expected = lastPublishedPos + (lastPublishedPlaying ? now - lastPublishedAt : 0)
         let due = force || !publishedOnce || key != lastPublishedKey || queueChanged
             || abs(pos - expected) > 3 || (s.localPlaying && now - lastPublishedAt > 15)
@@ -1086,11 +1090,28 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             publishedOnce = false               // try again next pass
             return
         }
+        if !out.bool("ok") {
+            // Nothing of it was kept: the queue still has to go.
+            lastPublishedQueue = nil
+            ownQueueRev = -1
+        }
         if !out.bool("ok"), let moved = out.obj("player") {
             ConsoleLog.shared.log("SharedPlayer", "PUT /player rejected: playback moved to another device")
             await applyPlayer(moved)            // the sound moved elsewhere meanwhile
         } else if out.bool("ok") {
             playerQueueRev = out.int("queueRev", playerQueueRev)
+            // The server says outright when the queue it holds isn't this phone's.
+            let needQueue = out.bool("needQueue")
+            if queueChanged && !needQueue {
+                ownQueueRev = out.int("queueRev", -1)
+            } else if needQueue || out.int("queueRev", ownQueueRev) != ownQueueRev {
+                // Another device changed the server's queue since: this
+                // phone's index points into the wrong list. Send ours again.
+                ConsoleLog.shared.log("SharedPlayer", "server holds another queue (needQueue \(needQueue), rev \(out.int("queueRev")) not \(ownQueueRev)): sending this phone's again")
+                ownQueueRev = -1
+                // Refused even with the queue in it: the next pass carries it again, no loop.
+                if !queueChanged { Task { await publishPlayer(force: true) } }
+            }
             var doc = playerDoc ?? [:]
             doc["device"] = deviceId()
             doc["rev"] = out.int("rev")
@@ -3103,6 +3124,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     /** A press shown here before the host's answer: (playing, until). */
     private var jamOptimistic: (playing: Bool, until: Double)?
     private var jamTicker: Task<Void, Never>?
+    /** The jam this phone hosts, once its full queue has gone for it. */
+    private var jamHostedId = ""
 
     /** This phone follows a host as a guest. */
     var followingJam: Bool { jamFollow }
@@ -3112,16 +3135,28 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     /** A jam view from Together: follow the host as a guest, or play on as the host. */
     func jamView(_ view: JSON, guest: Bool) async {
         if guest {
+            jamHostedId = ""
             if !jamFollow { await enterFollow() }
             followHost(view.obj("player") ?? [:])
-        } else if jamFollow {
-            // Started a jam of our own while following another: our queue comes back.
-            leaveFollow()
+        } else {
+            if jamFollow {
+                // Started a jam of our own while following another: our queue comes back.
+                leaveFollow()
+            }
+            // Hosting a jam new to this phone (started here, or made by a
+            // friend's Join): guests follow by index, so the whole queue goes.
+            let id = view.str("id")
+            if !id.isEmpty && id != jamHostedId {
+                jamHostedId = id
+                ownQueueRev = -1
+                await publishPlayer(force: true)
+            }
         }
     }
 
     /** The jam is over for this phone: its own queue back, if it was put aside. */
     func jamEnded() {
+        jamHostedId = ""
         if jamFollow || prefs.data(forKey: Self.jamSavedKey) != nil { leaveFollow() }
     }
 
