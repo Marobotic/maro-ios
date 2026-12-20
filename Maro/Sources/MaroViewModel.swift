@@ -152,6 +152,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     private var resumeTag = 0
     private var resumeTries = 0
     private var resumingAt: Double = -1
+    /**
+     * Until when (uptime) YouTube is not asked for streams on this phone: it
+     * refused one (HTTP 403 past the first seconds), so songs go to the
+     * server's copy instead of starting and dying at 0:12. A new network
+     * clears it.
+     */
+    private var youtubeRefusedUntil: Double = 0
     /** The song that last really started, for "stopped for another song". */
     private var lastPlaying: Track?
     private var loggedTag = 0
@@ -1643,7 +1650,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             } else if ready {
                 playRoute = "engine"
                 pInfo("The server has a copy now", job.track, "jukebox", details: "video \(videoId)")
-                playStreamAtTier(videoId, tag: tag, duration: job.track.duration)
+                // A song moved here mid-way (YouTube refused it) carries on from its second.
+                playStreamAtTier(videoId, tag: tag, duration: job.track.duration, at: max(resumingAt, 0))
             } else {
                 // No match on either provider, or the upload failed: skip
                 // this song rather than leave the player paused on it.
@@ -1695,6 +1703,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         s.localPlaying = false
         s.localPreparing = true
         s.localError = ""
+        s.localTrouble = ""
         state = s
         startTrack(track)
         warm((1...3).compactMap { queue[safe: start + $0] })
@@ -1959,6 +1968,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * guest stream. Nothing is asked of any other device.
      */
     func playYouTubeDirect(_ videoId: String, track: Track, tag: Int, at start: Double = 0, play: Bool = true) {
+        if uptime() < youtubeRefusedUntil {
+            pInfo("Source: the server's copy \u{2014} YouTube refused this phone's last stream (HTTP 403), so it is not asked again for a while",
+                  track, "jukebox", details: "video \(videoId)")
+            return playFromServer(track, videoId, tag: tag, at: start)
+        }
         playRoute = "youtube"
         Task { @MainActor in
             do {
@@ -1990,6 +2004,22 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 phone.stop()
                 requestCloud(track.with(videoId: videoId), .play(tag: tag))
             }
+        }
+    }
+
+    /**
+     * The server's copy of `videoId` from `start`: streamed when the server
+     * has it, else the server fetches it first (it reaches YouTube with the
+     * tokens this phone lacks) and it plays from there once ready.
+     */
+    private func playFromServer(_ track: Track, _ videoId: String, tag: Int, at start: Double) {
+        if serverCached.contains(videoId) {
+            playRoute = "stream"
+            playStreamAtTier(videoId, tag: tag, duration: track.duration, at: start)
+        } else {
+            playRoute = "engine"
+            phone.stop()
+            requestCloud(track.with(videoId: videoId), .play(tag: tag))
         }
     }
 
@@ -2179,6 +2209,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                                details: "YouTube addresses from the old network are dropped (they answer 403 elsewhere); Spotify reconnects")
         Task { await YouTubeDirect.shared.forgetStreams() }
         AudioCache.clear()
+        youtubeRefusedUntil = 0             // another network: YouTube gets another chance
         let playingSpotify = isPhone && state.localPlaying && phonePlayer?.onSpotify == true
         if old == "cellular" && new == "wifi" && playingSpotify { return }
         Spotify.shared.reconnect()
@@ -2559,6 +2590,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         if !played.isEmpty { Task { await client.markPlayed(played) } }
         state.localPreparing = false
         state.localError = ""
+        state.localTrouble = ""
         guard let track = state.localTrack else { return }
         // Only the copy that played is kept: a SoundCloud stream has none, and
         // the map's match for its song may be another recording.
@@ -2624,6 +2656,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     func onEnded() { advance(auto: true) }
 
+    func onTrouble(tag: Int, _ text: String) {
+        guard tag == playTag, state.localTrouble != text else { return }
+        state.localTrouble = text
+    }
+
+    func onNotice(_ text: String) { showStatus(text, "info") }
+
     /**
      * A stand-in copy ran out well before the song's length: it is another,
      * shorter recording. Playing it again would only end early again (a 234 s
@@ -2653,6 +2692,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     func skipCurrent() {
         failStreak += 1
         state.localPreparing = false
+        state.localTrouble = ""
         if failStreak >= skipStreakMax && state.localQueue.count > 1 {
             // Never stop on our own: the network is probably gone for a while.
             // Silence holds the app awake; the next song is tried after a pause
@@ -2681,14 +2721,26 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             return failSpotifyHandoff(tag: tag)
         }
         let track = state.localTrack
+        // YouTube answered 401/403 for this phone's stream: its address will not work again.
+        let refused = playRoute == "youtube" && message.hasPrefix("HTTP 4")
         if let track, startedTag == tag || resumingAt >= 0 {
             // It was playing: never leave it silent. The same second, on a fresh stream.
             let pos = startedTag == tag ? (phonePlayer?.currentPosition ?? 0) : resumingAt
-            return recoverMidSong(track, tag: tag, position: pos, what: "\(routeLabel()) failed: \(message)", details: details)
+            return recoverMidSong(track, tag: tag, position: pos, what: "\(routeLabel()) failed: \(message)", details: details, refused: refused)
         }
         let last = track == nil || retriedTag == tag
         ConsoleLog.shared.add(last ? .error : .warning, "Playback", routeSource(),
                               "\(routeLabel()) failed before it started: \(message)" + (last ? "" : "; trying another way"), track, details: details)
+        if !last { state.localTrouble = "Couldn't start from the \(routeLabel()): \(message). Trying another way" }
+        if let track, refused, retriedTag != tag {
+            retriedTag = tag
+            youtubeRefusedUntil = uptime() + Self.youtubeRest
+            let videoId = playVideoId.isEmpty ? videoIdOf(track) : playVideoId
+            if !videoId.isEmpty {
+                state.localTrouble = "YouTube refused the stream (\(message.prefix(8))). Getting your server's copy"
+                return playFromServer(track, videoId, tag: tag, at: 0)
+            }
+        }
         if let track, playRoute == "soundcloud", retriedTag != tag, track.source == "sc" {
             retriedTag = tag
             pInfo("Looking for the same recording on YouTube Music (title, artist and length must agree)", track, "ytm")
@@ -2752,10 +2804,15 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     func onStalled(tag: Int, position: Double, stuck: Double, why: String) {
         if tag != playTag { return }
         guard let track = state.localTrack else { return }
-        let what = stuck > 0 ? "Stalled \(Int(stuck)) s (\(why))" : why
+        let refused = why.hasPrefix("refused: ")
+        let what = stuck > 0 ? "Stalled \(Int(stuck)) s (\(why))" : refused ? "Stream " + why : why
         recoverMidSong(track, tag: tag, position: position, what: what,
-                       details: "route \(routeLabel()) \u{B7} at \(at(position))" + (playVideoId.isEmpty ? "" : " \u{B7} video \(playVideoId)"))
+                       details: "route \(routeLabel()) \u{B7} at \(at(position))" + (playVideoId.isEmpty ? "" : " \u{B7} video \(playVideoId)"),
+                       refused: refused && playRoute == "youtube")
     }
+
+    /** How long YouTube is left alone after it refused this phone a stream. */
+    private static let youtubeRest: Double = 30 * 60
 
     /**
      * A song that had been playing broke (round 2 M.2): an error from the
@@ -2764,7 +2821,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * stream of the same copy, then on the next source; each step is a
      * Warning in the log. After three tries it fails visibly and moves on.
      */
-    private func recoverMidSong(_ track: Track, tag: Int, position: Double, what: String, details: String) {
+    private func recoverMidSong(_ track: Track, tag: Int, position: Double, what: String, details: String, refused: Bool = false) {
         if resumeTag != tag {
             resumeTag = tag
             resumeTries = 0
@@ -2782,6 +2839,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let hotKey = track.source == "sc" && vid.isEmpty ? Self.scKey(track.id) : (vid.isEmpty ? videoIdOf(track) : vid)
         if playRoute != "file", !hotKey.isEmpty, let file = hotFile(hotKey) {
             ConsoleLog.shared.warn("Playback", "\(what) at \(at(pos)); carrying on from the copy already on the phone", track, source: routeSource(), details: details)
+            if refused { youtubeRefusedUntil = uptime() + Self.youtubeRest }
+            state.localTrouble = "\(what). Carrying on from the copy on this phone"
             playRoute = "file"
             phone.playFile(file, tag: tag, duration: track.duration, at: pos)
             return
@@ -2790,7 +2849,9 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         switch playRoute {
         case "spotify": step = resumeTries == 1 ? "spotify" : "youtube-any"
         case "soundcloud": step = resumeTries <= 2 ? "soundcloud" : "stop"
-        case "youtube": step = resumeTries == 1 || !serverCached.contains(vid) ? "youtube" : "server"
+        // Refused (HTTP 403): a fresh YouTube address is refused the same way, so the server's copy.
+        case "youtube": step = refused || uptime() < youtubeRefusedUntil ? "server-any"
+            : resumeTries == 1 || !serverCached.contains(vid) ? "youtube" : "server"
         case "file": step = "server"
         default: step = resumeTries == 1 ? "server" : "youtube"
         }
@@ -2799,9 +2860,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         case "spotify": next = "a new Spotify connection"
         case "soundcloud": next = "a fresh SoundCloud stream"
         case "youtube", "youtube-any": next = "a fresh YouTube address"
-        case "server": next = "the server's copy"
+        case "server", "server-any": next = "the server's copy"
         default: next = "nothing left"
         }
+        if refused { youtubeRefusedUntil = uptime() + Self.youtubeRest }
+        state.localTrouble = step == "stop" ? "" : "\(what). Trying \(next)"
         ConsoleLog.shared.warn("Playback", "\(what) at \(at(pos)); resuming from there on \(next) (try \(resumeTries) of 3)", track, source: routeSource(), details: details)
         let tries = resumeTries
         Task { @MainActor [weak self] in
@@ -2830,6 +2893,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             }
         case "youtube-any":
             playYouTubeInstead(track, tag: tag, at: max(pos, 1))
+        case "server-any":
+            let id = vid.isEmpty ? videoIdOf(track) : vid
+            if id.isEmpty {
+                playYouTubeInstead(track, tag: tag, at: max(pos, 1))
+            } else {
+                playFromServer(track, id, tag: tag, at: pos)
+            }
         case "server":
             let id = vid.isEmpty ? videoIdOf(track) : vid
             if id.isEmpty {
@@ -3092,6 +3162,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             return (AudioCache.asset(vid), plan("stream", vid, copy, v?.kbps ?? 0,
                                                 "server copy" + (v.map { " \u{B7} \($0.kbps) kbps" } ?? ""), "jukebox"))
         }
+        // YouTube refused this phone lately: not staged; it goes to the server when it comes up.
+        if uptime() < youtubeRefusedUntil { return nil }
         guard let stream = try? await YouTubeDirect.shared.audio(vid) else { return nil }
         return (AudioCache.youtubeAsset(vid, url: stream.url),
                 plan("youtube", vid, "yt:" + vid, stream.kbps,
@@ -3188,7 +3260,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 await AudioCache.lookup([vid])
                 AudioCache.precache(vid)
             }
-        } else if !vid.isEmpty {
+        } else if !vid.isEmpty && uptime() >= youtubeRefusedUntil {
             Task { @MainActor in
                 if let stream = try? await YouTubeDirect.shared.audio(vid) { AudioCache.precacheYouTube(vid, url: stream.url) }
             }
@@ -3246,11 +3318,16 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         if auto && !skipped && s.localRepeat == "one" {
             pInfo("Ended; repeating it (repeat one)", cur)
             releaseGap()
-            if phonePlayer?.hasMedia == true {
+            if phonePlayer?.onSpotify == true && phonePlayer?.hasMedia == true {
                 phone.seek(to: 0)
                 phone.play()
             } else {
-                // The file ran out before its stated length and the queue player let it go: load it again.
+                // Loaded afresh, never a seek back: a file that runs out before
+                // its stated length (2:39 of a 2:40 song) is let go by the queue
+                // player right after this, and the seek played nothing for 12 s
+                // on every repeat, saved songs too. A file or a stream's head
+                // still in memory starts again at once.
+                playReason = "repeat one"
                 playLocalQueue(queue, s.localQueueIndex, name: nil)
             }
             return

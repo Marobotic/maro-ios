@@ -438,6 +438,8 @@ struct UiState: Equatable {
     var localShuffle = false
     var localPreparing = false
     var localError = ""
+    /** What is wrong with the song right now (a stall, a refused stream, another source being tried); "" when nothing is. */
+    var localTrouble = ""
     /** YouTube songs taken down for good (removed, private), by video id: the reason YouTube gave. */
     var gone: [String: String] = [:]
 
@@ -617,8 +619,9 @@ struct UiState: Equatable {
         s.repeat = localRepeat
         s.shuffle = localShuffle
         s.origin = "phone"
-        s.loadingKey = localPreparing ? (localTrack?.id ?? "") : ""
-        s.loadingStage = localPreparing ? "Preparing on this phone" : ""
+        // Loading shows just a spinner and "Loading…"; a real problem shows its reason instead.
+        s.loadingKey = localPreparing || !localTrouble.isEmpty ? (localTrack?.id ?? "") : ""
+        s.loadingStage = localTrouble
         s.gateText = localError
         return s
     }

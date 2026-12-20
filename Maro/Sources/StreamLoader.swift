@@ -97,6 +97,22 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         return asset
     }
 
+    /** The address `asset` plays (the `url` it was made for); nil for one that does not play through here. */
+    static func source(of asset: AVURLAsset) -> String? {
+        guard asset.url.scheme == scheme else { return nil }
+        return URLComponents(url: asset.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "u" }?.value
+    }
+
+    /**
+     * A stream that answered with an error page past its first bytes (YouTube
+     * gives the head, then 403 for every later range): its address and the
+     * HTTP status, on the main queue. The player moves the song elsewhere at
+     * once instead of playing out the head and stalling.
+     */
+    var onRefused: (@MainActor (URL, Int) -> Void)?
+    /** HTTP status of a player request that got an error page, by task (queue only). */
+    private var refused: [Int: Int] = [:]
+
     /** What `asset` was measured to be so far; nil for one that does not play through here. */
     func meter(of asset: AVAsset) -> SampleMeter? {
         (objc_getAssociatedObject(asset, &Self.feedKey) as? Feed)?.meter
@@ -355,6 +371,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
             ConsoleLog.shared.log("StreamLoader", "GET \(response.url?.path ?? "stream") HTTP \(http.statusCode)")
+            refused[dataTask.taskIdentifier] = http.statusCode
             // An error page is not audio: neither the player nor the meter gets it.
             return completionHandler(.cancel)
         }
@@ -365,7 +382,18 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let status = refused.removeValue(forKey: task.taskIdentifier)
         guard let p = pending.removeValue(forKey: task.taskIdentifier), !p.request.isCancelled else { return }
+        if let status {
+            // Refused, not cancelled: the player hears why, and the view model moves the song.
+            lock.lock(); let url = sources[p.key]?.url; lock.unlock()
+            p.request.finishLoading(with: NSError(domain: "dev.marobotic.maro.stream", code: status,
+                                                  userInfo: [NSLocalizedDescriptionKey: "HTTP \(status) from \(url?.host ?? "the stream")"]))
+            if let url, let report = onRefused {
+                DispatchQueue.main.async { MainActor.assumeIsolated { report(url, status) } }
+            }
+            return
+        }
         if let error {
             ConsoleLog.shared.log("StreamLoader", "stream request failed: \(error.localizedDescription)")
             p.request.finishLoading(with: error)

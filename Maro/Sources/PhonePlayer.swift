@@ -321,6 +321,13 @@ protocol PhonePlayerEvents: AnyObject {
      */
     func onStalled(tag: Int, position: Double, stuck: Double, why: String)
     /**
+     * What is wrong with the song right now, in plain words, for the player
+     * bar ("" once audio flows again): a stall, the system holding the audio.
+     */
+    func onTrouble(tag: Int, _ text: String)
+    /** Something the listener should hear about once (a toast). */
+    func onNotice(_ text: String)
+    /**
      * The song staged behind this one (stage(_:key:duration:)) is now playing:
      * AVQueuePlayer moved to it by itself, with no gap and no network. The view
      * model makes it the queue's song and answers its new tag (0: not the song
@@ -367,6 +374,8 @@ final class PhonePlayer {
     /** The system holds the audio (a call, Siri): not a stall. */
     private var interrupted = false
     private var stallObserver: NSObjectProtocol?
+    /** The song whose stream was refused already (reported once). */
+    private var refusedTag = 0
 
     /** Buffering this long after the song started: the stream is gone, a fresh one is fetched. */
     private static let stallBuffering: Double = 12
@@ -421,8 +430,13 @@ final class PhonePlayer {
                     let src = self.spotifyUri != nil ? "spotify" : nil
                     if !ended {
                         ConsoleLog.shared.warn("Player", "Held: the audio was interrupted (a call, Siri, an alarm or another app)", self.nowTrack(), source: src)
+                        self.events?.onTrouble(tag: self.tag, "Paused by iOS: a call, Siri, an alarm or another app took the sound")
                     } else {
                         ConsoleLog.shared.info("Player", resume ? "Interruption over; playing on" : "Interruption over; left paused (the system did not ask to resume)", self.nowTrack(), source: src)
+                        self.events?.onTrouble(tag: self.tag, "")
+                        if !resume && (self.wantsToPlay || self.spotifyPlaying) {
+                            self.events?.onNotice("Paused: another app took the sound and iOS didn't give it back. Press play to carry on.")
+                        }
                     }
                 }
                 if ended && resume { self.resumeAfterInterruption() }
@@ -436,6 +450,29 @@ final class PhonePlayer {
                 ConsoleLog.shared.info("Player", "Paused: headphones unplugged", self.nowTrack(), source: self.spotifyUri != nil ? "spotify" : nil)
                 self.pause()
             }
+        }
+        StreamLoader.shared.onRefused = { [weak self] url, status in self?.streamRefused(url, status) }
+    }
+
+    /**
+     * The stream of the song playing answered an error page (YouTube hands
+     * this phone the first seconds of a song, then 403 for the rest). Moved
+     * on at once: before, the head played out, the song stalled at 0:12 and
+     * a fresh YouTube address was tried, which was refused the same way.
+     */
+    private func streamRefused(_ url: URL, _ status: Int) {
+        guard tag > 0, spotifyUri == nil, refusedTag != tag,
+              let asset = player.currentItem?.asset as? AVURLAsset,
+              StreamLoader.source(of: asset) == url.absoluteString else { return }
+        refusedTag = tag
+        let host = url.host ?? ""
+        let who = host.contains("googlevideo") || host.contains("youtube") ? "YouTube" : host.ifEmpty("The stream")
+        let why = "refused: \(who) answered HTTP \(status)"
+        ConsoleLog.shared.warn("Player", "Stream refused at \(Omp.fmtTime(currentPosition)): \(who) answered HTTP \(status)", nowTrack(), details: host)
+        if started {
+            events?.onStalled(tag: tag, position: currentPosition, stuck: 0, why: why)
+        } else {
+            events?.onFailed(tag: tag, notOnServer: false, message: "HTTP \(status) from \(who)", details: host)
         }
     }
 
@@ -713,6 +750,7 @@ final class PhonePlayer {
                 guard let self, self.tag == tag, self.started, self.bufferingSince == 0 else { return }
                 self.bufferingSince = uptime()
                 ConsoleLog.shared.warn("Player", "Stalled at \(Omp.fmtTime(self.currentPosition)): the stream ran dry", self.nowTrack())
+                self.events?.onTrouble(tag: tag, "Buffering at \(Omp.fmtTime(self.currentPosition)): no audio is arriving")
                 self.holdWhileStalled()
             }
         }
@@ -866,7 +904,18 @@ final class PhonePlayer {
             chain.append(cur)
             e = cur.userInfo[NSUnderlyingErrorKey] as? NSError
         }
-        let host = (player.currentItem?.asset as? AVURLAsset)?.url.host ?? ""
+        let asset = player.currentItem?.asset as? AVURLAsset
+        let host = asset.flatMap { StreamLoader.source(of: $0) }.flatMap { URL(string: $0)?.host } ?? asset?.url.host ?? ""
+        // The loader's own "refused" error (StreamLoader.onRefused) may reach the
+        // player first: the same plain reason, so the song goes to the server.
+        if let r = chain.first(where: { $0.domain == "dev.marobotic.maro.stream" && (400..<500).contains($0.code) && $0.code != 404 }) {
+            guard refusedTag != tag else { return }     // reported already; the song is being moved
+            refusedTag = tag
+            let who = host.contains("googlevideo") || host.contains("youtube") ? "YouTube" : host.ifEmpty("The stream")
+            ConsoleLog.shared.warn("Player", "Stream refused at \(Omp.fmtTime(currentPosition)): \(who) answered HTTP \(r.code)", nowTrack(), details: host)
+            events?.onFailed(tag: tag, notOnServer: false, message: "HTTP \(r.code) from \(who)", details: host)
+            return
+        }
         var details = chain.map { "\($0.domain) \($0.code): \(String($0.localizedDescription.prefix(300)))" }.joined(separator: "\n")
         if !host.isEmpty { details = host + "\n" + details }
         details += "\nat " + Omp.fmtTime(currentPosition)
@@ -882,6 +931,7 @@ final class PhonePlayer {
         if bufferingSince > 0 && spotifyUri == nil && player.timeControlStatus == .playing {
             let s = uptime() - bufferingSince
             bufferingSince = 0
+            events?.onTrouble(tag: tag, "")
             if s >= 0.7 {
                 let at = Omp.fmtTime(currentPosition)
                 if s >= 3 {
