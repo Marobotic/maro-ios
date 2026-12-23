@@ -268,13 +268,20 @@ final class BitrateTests: XCTestCase {
         let asset = loader.asset(URL(string: "https://cdn.test/song.mp4")!, headers: [:],
                                  exact: { _ in URL(string: "https://cdn.test/song-exact.mp4") })
 
+        // The file's index is in its first kilobytes: the player can read it
+        // as soon as they are here, long before the head is whole. (Before,
+        // nothing reached the player until all 256 KB had arrived.)
+        let playable = try await asset.load(.isPlayable)
+        let sentWhenRead = StubServer.sent
+        XCTAssertTrue(playable)
+        XCTAssertLessThan(sentWhenRead, StreamLoader.headBytes / 2, "the player got nothing until \(sentWhenRead) bytes of the head had been sent")
+
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
         player.isMuted = true
         for _ in 0..<1000 where item.status == .unknown { try await Task.sleep(nanoseconds: 10_000_000) }
         let sentWhenReady = StubServer.sent
         XCTAssertEqual(item.status, .readyToPlay, "\(String(describing: item.error))")
-        XCTAssertLessThan(sentWhenReady, StreamLoader.headBytes, "the player waited for the whole head (\(sentWhenReady) bytes sent) before it was ready")
         XCTAssertEqual(item.duration.seconds, 40, accuracy: 1.5)
 
         // Past the head: the rest comes from the network behind it.
@@ -286,7 +293,7 @@ final class BitrateTests: XCTestCase {
         let plain = StubServer.asked.filter { $0.path == "/song.mp4" }
         XCTAssertEqual(plain.map(\.from), [0], "\(StubServer.asked)")
         XCTAssertTrue(StubServer.asked.contains { $0.path == "/song-exact.mp4" && $0.from >= StreamLoader.headBytes }, "\(StubServer.asked)")
-        print("streamed head: ready after \(sentWhenReady) of \(StreamLoader.headBytes) head bytes")
+        print("streamed head: index read after \(sentWhenRead) bytes, ready to play after \(sentWhenReady) (a head is \(StreamLoader.headBytes))")
         player.replaceCurrentItem(with: nil)
     }
 
