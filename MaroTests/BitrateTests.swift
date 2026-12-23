@@ -268,13 +268,11 @@ final class BitrateTests: XCTestCase {
         let asset = loader.asset(URL(string: "https://cdn.test/song.mp4")!, headers: [:],
                                  exact: { _ in URL(string: "https://cdn.test/song-exact.mp4") })
 
-        // The file's index is in its first kilobytes: the player can read it
-        // as soon as they are here, long before the head is whole. (Before,
-        // nothing reached the player until all 256 KB had arrived.)
-        let playable = try await asset.load(.isPlayable)
-        let sentWhenRead = StubServer.sent
-        XCTAssertTrue(playable)
-        XCTAssertLessThan(sentWhenRead, StreamLoader.headBytes / 2, "the player got nothing until \(sentWhenRead) bytes of the head had been sent")
+        // What the loader hands the player while the head is still arriving.
+        // (How soon the player then calls itself ready is its own business:
+        // the Mac one reads this whole test song first.)
+        let fed = FedLog()
+        loader.onStreamed = { fed.add($0) }
 
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
@@ -283,6 +281,13 @@ final class BitrateTests: XCTestCase {
         let sentWhenReady = StubServer.sent
         XCTAssertEqual(item.status, .readyToPlay, "\(String(describing: item.error))")
         XCTAssertEqual(item.duration.seconds, 40, accuracy: 1.5)
+        // Before, nothing reached the player until all 256 KB of the head had
+        // arrived. Now its first bytes do, and more with every piece after.
+        let pieces = fed.all
+        let sentWhenRead = pieces.first ?? -1
+        XCTAssertGreaterThan(pieces.count, 4, "the head reached the player in \(pieces.count) pieces: \(pieces.prefix(8))")
+        XCTAssertGreaterThan(sentWhenRead, 0)
+        XCTAssertLessThan(sentWhenRead, StreamLoader.headBytes / 4, "the player got nothing until \(sentWhenRead) bytes of the head were here")
 
         // Past the head: the rest comes from the network behind it.
         StubServer.pace = nil
@@ -419,6 +424,14 @@ final class BitrateTests: XCTestCase {
         XCTAssertGreaterThan(collector.out.segments.count, 2)
         return collector.out
     }
+}
+
+/** What StreamLoader.onStreamed reported, in order. */
+private final class FedLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen: [Int] = []
+    func add(_ n: Int) { lock.lock(); seen.append(n); lock.unlock() }
+    var all: [Int] { lock.lock(); defer { lock.unlock() }; return seen }
 }
 
 /** A CDN in memory that answers ranges. */

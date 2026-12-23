@@ -72,6 +72,12 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         let asked: Date
     }
     private var fetching: [String: HeadFetch] = [:]
+    /**
+     * Told each time the player is handed a piece of a head that is still
+     * arriving: how much of the head was here at that moment (on `queue`).
+     * The tests read it; nothing in the app does.
+     */
+    var onStreamed: ((Int) -> Void)?
     /** URLSession task id -> the head it fetches (queue only). */
     private var headTasks: [Int: String] = [:]
     private var running = 0
@@ -340,6 +346,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
                 let bytes = f.data.subdata(in: Int(start)..<Int(upTo))
                 w.feed?.meter.feed(bytes, at: start)
                 data.respond(with: bytes)
+                self.onStreamed?(f.data.count)
             }
             if data.currentOffset >= end { loading.finishLoading(); return true }
             return false
