@@ -2304,6 +2304,24 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             return
         }
         if AudioCache.variant(videoId) != nil { return go() }
+        // At the top tier the copy asked for is the best one stored, and that
+        // is what the song's plain address plays: it starts now. Which copy
+        // that is (the name and rate the stats show) is asked alongside and
+        // filled in when it answers. Before, every song not on the phone
+        // waited for that answer first: up to 1.5 s with nothing asked for
+        // (seen in the phone's log, 2026-12-22: 1.2-1.5 s of each cold start).
+        if AudioCache.rung() == "max" {
+            go()
+            Task { @MainActor in
+                await AudioCache.lookup([videoId])
+                guard tag == playTag, playVideoId == videoId, let v = AudioCache.variant(videoId) else { return }
+                var s = state
+                s.audioCopy = v.name.contains(".") ? v.name : ""
+                s.audioDeclared = v.kbps
+                if s != state { state = s }
+            }
+            return
+        }
         Task { @MainActor in
             let ask = Task { @MainActor in await AudioCache.lookup([videoId]) }
             let timeout = Task { try? await Task.sleep(nanoseconds: 1_500_000_000) }

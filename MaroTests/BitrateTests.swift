@@ -243,6 +243,60 @@ final class BitrateTests: XCTestCase {
         player.replaceCurrentItem(with: nil)
     }
 
+    /**
+     * A song whose start is not on the phone is played from its first bytes:
+     * the player is fed while the head is still arriving, it does not wait for
+     * all of it (2-12 s of nothing on a slow line), and it plays on past the
+     * head from the network.
+     */
+    func testASongNotOnThePhoneIsFedAsItsBytesArrive() async throws {
+        let hls = try await Self.fragmented(try Self.m4a(seconds: 40))
+        let song = hls.initial + hls.segments.reduce(Data(), +)
+        XCTAssertGreaterThan(song.count, StreamLoader.headBytes + 64 * 1024, "the test song must be longer than a head")
+        StubServer.files = ["/song.mp4": song]
+        StubServer.sent = 0
+        // A slow line: 8 KB every 50 ms, so the head takes 1.6 s to arrive.
+        StubServer.pace = (8 * 1024, 0.05)
+        defer { StubServer.pace = nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubServer.self]
+        let loader = StreamLoader(configuration: config)
+        let asset = loader.asset(URL(string: "https://cdn.test/song.mp4")!, headers: [:])
+
+        let item = AVPlayerItem(asset: asset)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        for _ in 0..<1000 where item.status == .unknown { try await Task.sleep(nanoseconds: 10_000_000) }
+        let sentWhenReady = StubServer.sent
+        XCTAssertEqual(item.status, .readyToPlay, "\(String(describing: item.error))")
+        XCTAssertLessThan(sentWhenReady, StreamLoader.headBytes, "the player waited for the whole head (\(sentWhenReady) bytes sent) before it was ready")
+        XCTAssertEqual(item.duration.seconds, 40, accuracy: 1.5)
+
+        // Past the head: the rest comes from the network behind it.
+        StubServer.pace = nil
+        let landed = await player.seek(to: CMTime(seconds: 30, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(landed)
+        XCTAssertEqual(player.currentTime().seconds, 30, accuracy: 0.1)
+        print("streamed head: ready after \(sentWhenReady) of \(StreamLoader.headBytes) head bytes")
+        player.replaceCurrentItem(with: nil)
+    }
+
+    /** A song the server does not have still fails as "not on the server" (the view model then asks for a copy). */
+    func testASongTheServerDoesNotHaveFailsAsNotThere() async throws {
+        StubServer.files = [:]
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubServer.self]
+        let loader = StreamLoader(configuration: config)
+        let item = AVPlayerItem(asset: loader.asset(URL(string: "https://cdn.test/gone.mp4")!, headers: [:]))
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        for _ in 0..<500 where item.status == .unknown { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(item.status, .failed)
+        let chain = sequence(first: item.error as NSError?) { $0?.userInfo[NSUnderlyingErrorKey] as? NSError }.compactMap { $0 }
+        XCTAssertTrue(chain.contains { $0.code == -12938 || $0.localizedDescription.contains("404") }, "\(chain)")
+        player.replaceCurrentItem(with: nil)
+    }
+
     // -- made here ---------------------------------------------------------
 
     private static func unwrap(_ line: [Int]?) throws -> [Int] { try XCTUnwrap(line) }
@@ -355,10 +409,27 @@ final class BitrateTests: XCTestCase {
 private final class StubServer: URLProtocol {
     static var files: [String: Data] = [:]
     static var sent = 0
+    /** A slow line: this many bytes, then this long a wait, until all are sent (nil: all at once). */
+    static var pace: (bytes: Int, every: TimeInterval)?
+    private static let slow = DispatchQueue(label: "stub.slow")
+    private var body = Data()
+    private var at = 0
+    private var stopped = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    override func stopLoading() { Self.slow.async { self.stopped = true } }
+
+    /** The next piece of a paced answer (on `slow`). */
+    private func step(_ pace: (bytes: Int, every: TimeInterval)) {
+        if stopped { return }
+        if at >= body.count { client?.urlProtocolDidFinishLoading(self); return }
+        let piece = body.subdata(in: at..<min(body.count, at + pace.bytes))
+        at += piece.count
+        Self.sent += piece.count
+        client?.urlProtocol(self, didLoad: piece)
+        Self.slow.asyncAfter(deadline: .now() + pace.every) { self.step(pace) }
+    }
 
     override func startLoading() {
         let url = request.url!
@@ -376,6 +447,12 @@ private final class StubServer: URLProtocol {
             data = data.subdata(in: range[0]..<(last + 1))
         }
         headers["Content-Length"] = "\(data.count)"
+        if let pace = Self.pace {
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headers)!, cacheStoragePolicy: .notAllowed)
+            body = data
+            Self.slow.async { self.step(pace) }
+            return
+        }
         Self.sent += data.count
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headers)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)

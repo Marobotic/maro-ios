@@ -15,6 +15,12 @@ private let slog = RLogger(category: "Stream")
  * each, and the player reads through this loader: what is in the head comes
  * from memory at once, the rest streams from the network behind it.
  *
+ * A head that is not here yet when the song is tapped is not waited for: the
+ * player is fed its bytes as they arrive (HeadFetch), so the song sounds
+ * from the first of them and the rest loads behind what is playing. Before,
+ * the whole head had to be here first: quick on a good line, seconds of
+ * nothing on a slow one.
+ *
  * Every byte the player gets passes here, so this is also where a stream's
  * real bitrate is counted (SampleMeter): see `meter(of:)`.
  */
@@ -34,7 +40,27 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     private var sources: [String: Source] = [:]
     private var heads: [String: Head] = [:]
     private var headOrder: [String] = []
-    private var fetching: [String: [(Head?) -> Void]] = [:]
+    /**
+     * A head on its way. `done` is changed under `lock`; the rest only on
+     * `queue`, where the session and the player both call.
+     */
+    private final class HeadFetch {
+        var data = Data()
+        /** The whole file's size, once the answer's headers said it (-1 before). */
+        var total: Int64 = -1
+        var status = 0
+        var done: [(Head?) -> Void] = []
+        /** The player's requests being fed from `data` as it grows. */
+        var waiters: [Waiter] = []
+    }
+    private struct Waiter {
+        let loading: AVAssetResourceLoadingRequest
+        let feed: Feed?
+        let asked: Date
+    }
+    private var fetching: [String: HeadFetch] = [:]
+    /** URLSession task id -> the head it fetches (queue only). */
+    private var headTasks: [Int: String] = [:]
     private var running = 0
     /** Asked and answered 404: not on the droplet (the player's failure says so). */
     private var missing: Set<String> = []
@@ -221,48 +247,150 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         }
     }
 
-    /** The head of `key`: from memory, or one ranged request. Calls back on `queue`. */
-    private func fetchHead(_ key: String, _ done: @escaping (Head?) -> Void) {
+    /**
+     * The head of `key`: from memory, or one ranged request. Calls back on
+     * `queue` once all of it is here. `waiter` is a request of the player's
+     * for a song whose head is not here: it is fed as the bytes arrive.
+     * Always called on `queue` (the player's requests, the pump and the
+     * session all run there), so a head cannot end between a request being
+     * added to it here and being fed.
+     */
+    private func fetchHead(_ key: String, feeding waiter: Waiter? = nil, _ done: @escaping (Head?) -> Void) {
         lock.lock()
-        if let h = heads[key] { lock.unlock(); queue.async { done(h) }; return }
-        if fetching[key] != nil { fetching[key]!.append(done); lock.unlock(); return }
-        guard let src = sources[key] else { lock.unlock(); queue.async { done(nil) }; return }
-        fetching[key] = [done]
+        if let h = heads[key] {
+            lock.unlock()
+            if let waiter { serve(waiter.loading, key: key, head: h, feed: waiter.feed) }
+            queue.async { done(h) }
+            return
+        }
+        if let f = fetching[key] {
+            f.done.append(done)
+            lock.unlock()
+            if let waiter {
+                f.waiters.append(waiter)
+                feedWaiters(f, key: key)
+            }
+            return
+        }
+        guard let src = sources[key] else {
+            lock.unlock()
+            if let waiter { fail(waiter.loading, key: key) }
+            queue.async { done(nil) }
+            return
+        }
+        let f = HeadFetch()
+        f.done = [done]
+        if let waiter { f.waiters.append(waiter) }
+        fetching[key] = f
         lock.unlock()
         var req = URLRequest(url: src.url, timeoutInterval: 15)
         for (k, v) in src.headers { req.setValue(v, forHTTPHeaderField: k) }
         req.setValue("bytes=0-\(Self.headBytes - 1)", forHTTPHeaderField: "Range")
-        let task = plain.dataTask(with: req) { data, response, error in
-            var head: Head?
-            if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
-                ConsoleLog.shared.log("StreamLoader", "GET \(src.url.path) HTTP \(http.statusCode)")
-            } else if let error {
-                ConsoleLog.shared.log("StreamLoader", "GET \(src.url.path) failed: \(error.localizedDescription)")
-            }
-            if (response as? HTTPURLResponse)?.statusCode == 404 {
-                self.lock.lock(); self.missing.insert(key); self.lock.unlock()
-            }
-            if let data, let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206 {
-                var total = Int64(data.count)
-                if http.statusCode == 206, let range = http.value(forHTTPHeaderField: "Content-Range"),
-                   let slash = range.lastIndex(of: "/"), let n = Int64(range[range.index(after: slash)...]) {
-                    total = n
-                }
-                head = Head(data: data, total: total)
-            }
-            self.lock.lock()
-            if let head {
-                self.heads[key] = head
-                self.headOrder.removeAll { $0 == key }
-                self.headOrder.append(key)
-                while self.headOrder.count > Self.keep { self.heads.removeValue(forKey: self.headOrder.removeFirst()) }
-            }
-            let callbacks = self.fetching.removeValue(forKey: key) ?? []
-            self.lock.unlock()
-            self.queue.async { callbacks.forEach { $0(head) } }
-        }
+        let task = session.dataTask(with: req)
         task.priority = URLSessionTask.highPriority
+        headTasks[task.taskIdentifier] = key
         task.resume()
+    }
+
+    /**
+     * Hand each waiting request of the player's what has arrived of the head
+     * since it was last fed (queue only). One that has all it asked for is
+     * finished; one that wants bytes past the head goes on from the network.
+     */
+    private func feedWaiters(_ f: HeadFetch, key: String) {
+        // Nothing can be said before the file's size is known, nor its type
+        // before its first bytes are here.
+        guard f.total > 0, f.data.count >= 4 else { return }
+        let have = Int64(f.data.count)
+        f.waiters.removeAll { w in
+            let loading = w.loading
+            if loading.isCancelled || loading.isFinished { return true }
+            if let info = loading.contentInformationRequest, info.contentType == nil {
+                info.contentType = (SampleMeter.isMp3(f.data) ? AVFileType.mp3 : .m4a).rawValue
+                info.contentLength = f.total
+                info.isByteRangeAccessSupported = true
+                slog.info("head streaming: first bytes in \(Int(Date().timeIntervalSince(w.asked) * 1000)) ms (\(f.data.count) bytes so far)")
+            }
+            guard let data = loading.dataRequest else { loading.finishLoading(); return true }
+            let end = data.requestsAllDataToEndOfResource ? f.total : min(f.total, data.requestedOffset + Int64(data.requestedLength))
+            // Past the head (the end of the file, a seek): its own request.
+            if data.currentOffset >= Int64(Self.headBytes) {
+                self.fetchOn(loading, data, end: end, key: key, feed: w.feed)
+                return true
+            }
+            let upTo = min(end, have)
+            if upTo > data.currentOffset {
+                let start = data.currentOffset
+                let bytes = f.data.subdata(in: Int(start)..<Int(upTo))
+                w.feed?.meter.feed(bytes, at: start)
+                data.respond(with: bytes)
+            }
+            if data.currentOffset >= end { loading.finishLoading(); return true }
+            return false
+        }
+    }
+
+    /** The answer to a head's request began (queue only). False: not audio, it is cancelled. */
+    private func headAnswered(_ key: String, _ response: URLResponse) -> Bool {
+        lock.lock(); let f = fetching[key]; lock.unlock()
+        guard let f, let http = response as? HTTPURLResponse else { return false }
+        f.status = http.statusCode
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            ConsoleLog.shared.log("StreamLoader", "GET \(http.url?.path ?? "head") HTTP \(http.statusCode)")
+            if http.statusCode == 404 { lock.lock(); missing.insert(key); lock.unlock() }
+            return false
+        }
+        if http.statusCode == 206 {
+            f.total = Self.total(http) ?? -1
+        } else if http.expectedContentLength > 0 {
+            f.total = http.expectedContentLength
+        }
+        return true
+    }
+
+    /** A head's request is over (queue only): kept if any of it came, and whoever waited is told. */
+    private func headEnded(_ key: String, _ error: Error?) {
+        lock.lock(); let f = fetching[key]; let path = sources[key]?.url.path ?? "head"; lock.unlock()
+        guard let f else { return }
+        if let error, (error as NSError).code != NSURLErrorCancelled || f.status == 0 {
+            ConsoleLog.shared.log("StreamLoader", "GET \(path) failed: \(error.localizedDescription)")
+        }
+        var head: Head?
+        let ok = f.status == 200 || f.status == 206
+        if ok && !f.data.isEmpty && (error == nil || f.total > 0) {
+            // Cut short by a dropped connection: what came is still the start
+            // of the song, and the player goes on from the network after it.
+            head = Head(data: f.data, total: f.total > 0 ? f.total : Int64(f.data.count))
+        }
+        lock.lock()
+        if let head {
+            heads[key] = head
+            headOrder.removeAll { $0 == key }
+            headOrder.append(key)
+            while headOrder.count > Self.keep { heads.removeValue(forKey: headOrder.removeFirst()) }
+        }
+        fetching.removeValue(forKey: key)
+        let callbacks = f.done
+        f.done = []
+        lock.unlock()
+        let waiters = f.waiters
+        f.waiters = []
+        for w in waiters where !w.loading.isCancelled && !w.loading.isFinished {
+            if let head {
+                serve(w.loading, key: key, head: head, feed: w.feed)
+            } else {
+                fail(w.loading, key: key)
+            }
+        }
+        callbacks.forEach { $0(head) }
+    }
+
+    /** The song's start could not be had: the player hears whether it is not on the droplet (404) or did not start. */
+    private func fail(_ loading: AVAssetResourceLoadingRequest, key: String) {
+        // CoreMedia's code for an HTTP 404, which PhonePlayer reads as "not on the droplet".
+        lock.lock(); let gone = missing.remove(key) != nil; lock.unlock()
+        loading.finishLoading(with: NSError(domain: "dev.marobotic.maro.stream", code: gone ? -12938 : -1,
+                                            userInfo: [NSLocalizedDescriptionKey: gone ? "404 not on the server" : "The stream did not start"]))
     }
 
     // -- serving the player ------------------------------------------------
@@ -293,18 +421,24 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
             return true
         }
         let asked = Date()
-        fetchHead(key) { head in
-            if loadingRequest.contentInformationRequest != nil {
-                slog.info("head \(had ? "on the phone" : "fetched", privacy: .public) in \(Int(Date().timeIntervalSince(asked) * 1000)) ms (\(head?.data.count ?? -1) bytes)")
+        if had {
+            // On the phone already: all of it at once.
+            fetchHead(key) { head in
+                if loadingRequest.contentInformationRequest != nil {
+                    slog.info("head on the phone in \(Int(Date().timeIntervalSince(asked) * 1000)) ms (\(head?.data.count ?? -1) bytes)")
+                }
+                guard let head else { return self.fail(loadingRequest, key: key) }
+                self.serve(loadingRequest, key: key, head: head, feed: feed)
             }
-            guard let head else {
-                // CoreMedia's code for an HTTP 404, which PhonePlayer reads as "not on the droplet".
-                self.lock.lock(); let gone = self.missing.remove(key) != nil; self.lock.unlock()
-                loadingRequest.finishLoading(with: NSError(domain: "dev.marobotic.maro.stream", code: gone ? -12938 : -1,
-                                                           userInfo: [NSLocalizedDescriptionKey: gone ? "404 not on the server" : "The stream did not start"]))
-                return
+            return true
+        }
+        // Not here yet: the player gets its bytes as they arrive (feedWaiters),
+        // and is finished or failed when the head's request ends (headEnded).
+        let info = loadingRequest.contentInformationRequest != nil
+        fetchHead(key, feeding: Waiter(loading: loadingRequest, feed: feed, asked: asked)) { head in
+            if info {
+                slog.info("head fetched in \(Int(Date().timeIntervalSince(asked) * 1000)) ms (\(head?.data.count ?? -1) bytes)")
             }
-            self.serve(loadingRequest, key: key, head: head, feed: feed)
         }
         return true
     }
@@ -360,6 +494,13 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if let key = headTasks[dataTask.taskIdentifier] {
+            lock.lock(); let f = fetching[key]; lock.unlock()
+            guard let f else { return dataTask.cancel() }
+            f.data.append(data)
+            feedWaiters(f, key: key)
+            return
+        }
         guard let p = pending[dataTask.taskIdentifier] else { return dataTask.cancel() }
         if p.request.isCancelled { pending.removeValue(forKey: dataTask.taskIdentifier); return dataTask.cancel() }
         guard let asked = p.request.dataRequest else { return }
@@ -369,6 +510,9 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let key = headTasks[dataTask.taskIdentifier] {
+            return completionHandler(headAnswered(key, response) ? .allow : .cancel)
+        }
         if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
             ConsoleLog.shared.log("StreamLoader", "GET \(response.url?.path ?? "stream") HTTP \(http.statusCode)")
             refused[dataTask.taskIdentifier] = http.statusCode
@@ -382,6 +526,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let key = headTasks.removeValue(forKey: task.taskIdentifier) { return headEnded(key, error) }
         let status = refused.removeValue(forKey: task.taskIdentifier)
         guard let p = pending.removeValue(forKey: task.taskIdentifier), !p.request.isCancelled else { return }
         if let status {

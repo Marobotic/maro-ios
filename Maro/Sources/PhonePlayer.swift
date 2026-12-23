@@ -882,12 +882,37 @@ final class PhonePlayer {
                 // running in the background; a paused one it suspends.
                 player.automaticallyWaitsToMinimizeStalling = true
                 events?.onStarted(tag: tag)
+                logAudible(item)
             }
             report()
         case .failed:
             fail(item.error, tag: tag)
         default:
             break
+        }
+    }
+
+    /**
+     * Whether a song that starts can be heard, once per start: where the
+     * sound goes, how loud, and whether the item has sound at all. A song
+     * "playing" in silence (reported 2026-12-23 for songs not on the phone,
+     * gone after a restart) then says which of these it was.
+     */
+    private func logAudible(_ item: AVPlayerItem) {
+        let session = AVAudioSession.sharedInstance()
+        let route = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: "+")
+        let audio = item.tracks.filter { $0.assetTrack?.mediaType == .audio }
+        let enabled = audio.filter(\.isEnabled).count
+        let line = "out \(route.isEmpty ? "none" : route) \u{B7} system volume \(Int(session.outputVolume * 100))% \u{B7} player \(Int(player.volume * 100))%"
+            + (player.isMuted ? " muted" : "") + " \u{B7} audio tracks \(enabled)/\(audio.count)"
+            + " \u{B7} session \(session.category.rawValue)" + (session.isOtherAudioPlaying ? " \u{B7} another app is playing" : "")
+        if route.isEmpty || player.volume == 0 || player.isMuted || (!audio.isEmpty && enabled == 0) {
+            ConsoleLog.shared.warn("Audio", "This song would be silent: " + line, nowTrack())
+            // A player left muted or at zero is never what the listener set
+            // (the volume control stops at the system's): put it back.
+            if player.isMuted { player.isMuted = false }
+        } else {
+            ConsoleLog.shared.log("Audio", "Started audible: " + line)
         }
     }
 
