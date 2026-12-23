@@ -99,14 +99,26 @@ enum AudioCache {
     static func asset(_ videoId: String) -> AVURLAsset {
         if let asset = warmed[key(videoId)] { return asset }
         let (url, headers) = source(videoId)
-        return StreamLoader.shared.asset(url, headers: headers)
+        return StreamLoader.shared.asset(url, headers: headers, exact: exactCopy(videoId))
+    }
+
+    /**
+     * The address of exactly the copy the droplet answered with (it names it
+     * in X-Audio-Variant): the rest of the song is asked there, so a better
+     * copy stored while it plays is never joined to this one's start.
+     */
+    nonisolated static func exactCopy(_ videoId: String) -> StreamLoader.Exact {
+        { http in
+            guard let name = http.value(forHTTPHeaderField: "X-Audio-Variant"), !name.isEmpty else { return nil }
+            return MaroClient.audioURL(videoId, copy: name)
+        }
     }
 
     /** The start of these songs onto the phone (StreamLoader), so a tap plays at once. */
     static func prefetchHeads(_ videoIds: [String]) {
         for v in videoIds where !v.isEmpty {
             let (url, headers) = source(v)
-            StreamLoader.shared.prefetch(url, headers: headers)
+            StreamLoader.shared.prefetch(url, headers: headers, exact: exactCopy(v))
         }
     }
 

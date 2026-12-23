@@ -32,8 +32,19 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     private static let scheme = "jbstream"
     private static let keep = 60
 
-    private struct Source { let url: URL; let headers: [String: String] }
-    private struct Head { let data: Data; let total: Int64 }
+    /**
+     * `exact` names the file an answer came from, as an address that only
+     * ever gives that file's bytes. An address that hands out "the best copy"
+     * (the droplet's plain one) changes file when a better copy is stored;
+     * the rest of a song asked there would then be another encode's bytes
+     * joined to this one's start: noise or silence under a moving playhead
+     * (2026-12-22, songs fetched for the play: the 130 kbps file, then the
+     * 257 kbps one a minute later). So everything after the head is asked of
+     * the exact address the head named.
+     */
+    typealias Exact = @Sendable (HTTPURLResponse) -> URL?
+    private struct Source { let url: URL; let headers: [String: String]; let exact: Exact? }
+    private struct Head { let data: Data; let total: Int64; var exact: URL? = nil }
 
     let queue = DispatchQueue(label: "dev.marobotic.maro.stream")
     private let lock = NSLock()
@@ -50,6 +61,8 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         var total: Int64 = -1
         var status = 0
         var done: [(Head?) -> Void] = []
+        /** The exact file that is answering (Source.exact), nil when it cannot be named. */
+        var exact: URL?
         /** The player's requests being fed from `data` as it grows. */
         var waiters: [Waiter] = []
     }
@@ -71,6 +84,8 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         let meter = SampleMeter()
         let joined: JoinedStream?
         let head: Head?
+        /** The exact file this asset's head came from (queue only). */
+        var exact: URL?
         init(joined: JoinedStream? = nil, head: Head? = nil) {
             self.joined = joined
             self.head = head
@@ -103,14 +118,14 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     // -- the asset ---------------------------------------------------------
 
     /** An asset that plays `url` through the head kept here. */
-    func asset(_ url: URL, headers: [String: String]) -> AVURLAsset {
-        asset(url, headers: headers, feed: Feed())
+    func asset(_ url: URL, headers: [String: String], exact: Exact? = nil) -> AVURLAsset {
+        asset(url, headers: headers, feed: Feed(), exact: exact)
     }
 
-    private func asset(_ url: URL, headers: [String: String], feed: Feed) -> AVURLAsset {
+    private func asset(_ url: URL, headers: [String: String], feed: Feed, exact: Exact? = nil) -> AVURLAsset {
         let key = url.absoluteString, id = UUID().uuidString
         lock.lock()
-        sources[key] = Source(url: url, headers: headers)
+        sources[key] = Source(url: url, headers: headers, exact: exact)
         feeds.setObject(feed, forKey: id as NSString)
         lock.unlock()
         var c = URLComponents()
@@ -218,10 +233,10 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
     // -- fetching heads ahead ---------------------------------------------
 
     /** Fetch the start of `url` in the background, three at a time. */
-    func prefetch(_ url: URL, headers: [String: String]) {
+    func prefetch(_ url: URL, headers: [String: String], exact: Exact? = nil) {
         let key = url.absoluteString
         lock.lock()
-        sources[key] = Source(url: url, headers: headers)
+        sources[key] = Source(url: url, headers: headers, exact: exact)
         let skip = heads[key] != nil || fetching[key] != nil || waiting.contains(key)
         if !skip { waiting.append(key) }
         lock.unlock()
@@ -305,6 +320,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         f.waiters.removeAll { w in
             let loading = w.loading
             if loading.isCancelled || loading.isFinished { return true }
+            if let exact = f.exact { w.feed?.exact = exact }
             if let info = loading.contentInformationRequest, info.contentType == nil {
                 info.contentType = (SampleMeter.isMp3(f.data) ? AVFileType.mp3 : .m4a).rawValue
                 info.contentLength = f.total
@@ -332,9 +348,10 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
 
     /** The answer to a head's request began (queue only). False: not audio, it is cancelled. */
     private func headAnswered(_ key: String, _ response: URLResponse) -> Bool {
-        lock.lock(); let f = fetching[key]; lock.unlock()
+        lock.lock(); let f = fetching[key]; let name = sources[key]?.exact; lock.unlock()
         guard let f, let http = response as? HTTPURLResponse else { return false }
         f.status = http.statusCode
+        if http.statusCode == 200 || http.statusCode == 206 { f.exact = name?(http) }
         guard http.statusCode == 200 || http.statusCode == 206 else {
             ConsoleLog.shared.log("StreamLoader", "GET \(http.url?.path ?? "head") HTTP \(http.statusCode)")
             if http.statusCode == 404 { lock.lock(); missing.insert(key); lock.unlock() }
@@ -360,7 +377,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         if ok && !f.data.isEmpty && (error == nil || f.total > 0) {
             // Cut short by a dropped connection: what came is still the start
             // of the song, and the player goes on from the network after it.
-            head = Head(data: f.data, total: f.total > 0 ? f.total : Int64(f.data.count))
+            head = Head(data: f.data, total: f.total > 0 ? f.total : Int64(f.data.count), exact: f.exact)
         }
         lock.lock()
         if let head {
@@ -445,6 +462,7 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
 
     private func serve(_ loading: AVAssetResourceLoadingRequest, key: String, head: Head, feed: Feed?) {
         if loading.isCancelled { return }
+        if let exact = head.exact { feed?.exact = exact }
         if let info = loading.contentInformationRequest {
             info.contentType = (SampleMeter.isMp3(head.data) ? AVFileType.mp3 : .m4a).rawValue
             info.contentLength = head.total
@@ -470,7 +488,8 @@ final class StreamLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDat
         let src = sources[key]
         lock.unlock()
         guard let src else { loading.finishLoading(with: URLError(.cannotLoadFromNetwork)); return }
-        var url = src.url, first = from, last = end - 1
+        // The file the head came from, by its own address when it has one.
+        var url = feed?.exact ?? src.url, first = from, last = end - 1
         if let joined = feed?.joined {
             guard let part = joined.part(at: from) else { loading.finishLoading(with: URLError(.cannotLoadFromNetwork)); return }
             url = part.url

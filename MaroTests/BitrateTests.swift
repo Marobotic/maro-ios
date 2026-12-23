@@ -261,7 +261,12 @@ final class BitrateTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubServer.self]
         let loader = StreamLoader(configuration: config)
-        let asset = loader.asset(URL(string: "https://cdn.test/song.mp4")!, headers: [:])
+        // The address hands out "the best copy"; the head's answer names the
+        // file it is (here: /song-exact.mp4), and the rest must be asked there.
+        StubServer.files["/song-exact.mp4"] = song
+        StubServer.asked = []
+        let asset = loader.asset(URL(string: "https://cdn.test/song.mp4")!, headers: [:],
+                                 exact: { _ in URL(string: "https://cdn.test/song-exact.mp4") })
 
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
@@ -277,6 +282,10 @@ final class BitrateTests: XCTestCase {
         let landed = await player.seek(to: CMTime(seconds: 30, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         XCTAssertTrue(landed)
         XCTAssertEqual(player.currentTime().seconds, 30, accuracy: 0.1)
+        // Only the head was asked of the changing address; all the rest of the file that answered it.
+        let plain = StubServer.asked.filter { $0.path == "/song.mp4" }
+        XCTAssertEqual(plain.map(\.from), [0], "\(StubServer.asked)")
+        XCTAssertTrue(StubServer.asked.contains { $0.path == "/song-exact.mp4" && $0.from >= StreamLoader.headBytes }, "\(StubServer.asked)")
         print("streamed head: ready after \(sentWhenReady) of \(StreamLoader.headBytes) head bytes")
         player.replaceCurrentItem(with: nil)
     }
@@ -409,6 +418,8 @@ final class BitrateTests: XCTestCase {
 private final class StubServer: URLProtocol {
     static var files: [String: Data] = [:]
     static var sent = 0
+    /** Every request answered: its path and where its range starts (0 without one). */
+    static var asked: [(path: String, from: Int)] = []
     /** A slow line: this many bytes, then this long a wait, until all are sent (nil: all at once). */
     static var pace: (bytes: Int, every: TimeInterval)?
     private static let slow = DispatchQueue(label: "stub.slow")
@@ -440,6 +451,8 @@ private final class StubServer: URLProtocol {
         }
         var code = 200
         var headers: [String: String] = [:]
+        let wanted = request.value(forHTTPHeaderField: "Range")?.dropFirst(6).split(separator: "-").compactMap({ Int($0) }) ?? []
+        Self.asked.append((url.path, wanted.first ?? 0))
         if let range = request.value(forHTTPHeaderField: "Range")?.dropFirst(6).split(separator: "-").compactMap({ Int($0) }), range.count == 2 {
             code = 206
             let total = data.count, last = min(range[1], total - 1)
