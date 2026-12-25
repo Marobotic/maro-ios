@@ -16,7 +16,7 @@ struct ConsoleEntry: Identifiable, Equatable {
     let level: Level
     /** What wrote it: Playback, Player, Spotify, Devices, Network, MaroClient... */
     let area: String
-    /** spotify, ytm, sc or jukebox (the server, this phone, the app). */
+    /** spotify, ytm, sc, am, ang or jukebox (the server, this phone, the app). */
     let source: String
     let message: String
     /** "Title - Artist" of the song it is about, empty when none. */
@@ -138,7 +138,7 @@ final class ConsoleLog: ObservableObject {
 
     static func keyOf(_ t: Track) -> String { t.id.isEmpty ? "" : "\(t.source):\(t.id)" }
 
-    /** spotify / ytm / sc for a song from that service; jukebox for the rest. */
+    /** spotify / ytm / sc / am / ang for a song from that service; jukebox for the rest. */
     static func serviceOf(_ t: Track?) -> String { serviceOf(source: t?.source ?? "") }
 
     static func serviceOf(source: String) -> String {
@@ -146,6 +146,8 @@ final class ConsoleLog: ObservableObject {
         case "spotify": return "spotify"
         case "ytm", "youtube": return "ytm"
         case "sc": return "sc"
+        case "am": return "am"
+        case "ang": return "ang"
         default: return "jukebox"
         }
     }
@@ -155,6 +157,8 @@ final class ConsoleLog: ObservableObject {
         case "spotify": return "Spotify"
         case "ytm": return "YouTube Music"
         case "sc": return "SoundCloud"
+        case "am": return "Apple Music"
+        case "ang": return "Anghami"
         default: return "Jukebox"
         }
     }
@@ -163,6 +167,8 @@ final class ConsoleLog: ObservableObject {
         if tag.hasPrefix("Spotify") { return "spotify" }
         if tag.hasPrefix("YouTube") || tag.hasPrefix("Ytm") { return "ytm" }
         if tag.hasPrefix("SoundCloud") { return "sc" }
+        if tag.hasPrefix("Apple Music") { return "am" }
+        if tag.hasPrefix("Anghami") { return "ang" }
         return "jukebox"
     }
 

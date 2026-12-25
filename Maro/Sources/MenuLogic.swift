@@ -58,6 +58,18 @@ enum SongQuality {
         let pct = total > 0 ? min(100, Int(Double(done) / Double(total) * 100)) : 0
         return "\(kbps) saving \(pct)%"
     }
+
+    /**
+     * The playing song's bitrate line, the desktop's: "129 kbps · getting 320",
+     * or "129 kbps · 256 saving 42%" while a higher copy chosen for it is on its
+     * way. `getting` is the rate being switched to, `savingKbps` the chosen
+     * copy's and `saving` its text; 0 is none.
+     */
+    static func bitrateLine(_ kbps: Int, getting: Int, savingKbps: Int, saving: String) -> String {
+        if savingKbps > kbps + 8 { return "\(kbps) kbps \u{B7} \(saving)" }
+        if getting > kbps { return "\(kbps) kbps \u{B7} getting \(getting)" }
+        return "\(kbps) kbps"
+    }
 }
 
 /** One of the server's stored copies, measured. */

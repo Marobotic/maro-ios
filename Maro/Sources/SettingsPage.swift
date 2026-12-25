@@ -18,6 +18,8 @@ struct SettingsPage: View {
     // The plans as they arrive (Spotify's a moment after it connects).
     @ObservedObject private var plans = Plans.shared
     @State private var showingConsole = false
+    @State private var ytmChannels: [YtmChannel] = []
+    @AppStorage(YouTubeMusic.channelKey) private var ytmChannel = ""
 
     var body: some View {
         NavigationStack {
@@ -89,6 +91,10 @@ struct SettingsPage: View {
                               onProfile: { vm.profiles.openMine() },
                               flow: state.signInFlows["maro"], vm: vm)
             service("ytm", "YouTube Music", slot: ServiceSessions.ytm, who: YtmDevice.shared.account)
+            // Brand accounts: only when the sign-in has more than one channel.
+            if state.services.contains(ServiceSessions.ytm) && ytmChannels.count > 1 {
+                SettingsChoice(label: "YouTube channel", value: ytmChannel, options: channelOptions) { vm.setYtmChannel($0) }
+            }
             service("spotify", "Spotify", slot: ServiceSessions.librespot, who: Spotify.shared.user)
             service("sc", "SoundCloud", slot: ServiceSessions.soundcloud,
                     who: ServiceSessions.shared.session(ServiceSessions.soundcloud)?.obj("user")?.str("name") ?? "")
@@ -97,6 +103,11 @@ struct SettingsPage: View {
             webService(WebSvc.ang)
         }
         SettingsNote("Spotify and SoundCloud are shared between your devices and kept on your account. Sign in to YouTube Music, Apple Music and Anghami on each device; their sessions stay on that device. Apple Music and Anghami songs play as their YouTube Music copy.")
+            .task(id: state.services.contains(ServiceSessions.ytm)) { ytmChannels = await YouTubeMusic.shared.channels() }
+    }
+
+    private var channelOptions: [(String, String)] {
+        ytmChannels.map { c -> (String, String) in (c.pageId, c.handle.isEmpty ? c.name : "\(c.name)  \u{B7}  \(c.handle)") }
     }
 
     private func service(_ key: String, _ label: String, slot: String, who: String) -> ServiceAccountRow {
@@ -255,7 +266,7 @@ private struct ConsolePage: View {
     @ObservedObject var vm: MaroViewModel
     @ObservedObject private var console = ConsoleLog.shared
     @State private var level = "all"          // errors | warnings | all
-    @State private var source = ""            // "" | spotify | ytm | sc | jukebox
+    @State private var source = ""            // "" | spotify | ytm | sc | am | ang | jukebox
     @State private var query = ""
     @State private var songOnly = false
     @State private var range = 0
@@ -266,6 +277,11 @@ private struct ConsolePage: View {
     ]
     static let levelE = Color(hex: 0xFF6B5E)
     static let levelW = Color(hex: 0xF0B400)
+
+    /** A service's square: the playing colour, and Apple Music's and Anghami's own. */
+    static func dot(_ source: String) -> Color {
+        source == "am" || source == "ang" ? Omp.sourceColor(source) : Omp.playingColor(source)
+    }
 
     private var songKey: String { state.displayState().track.map(ConsoleLog.keyOf) ?? "" }
 
@@ -298,8 +314,8 @@ private struct ConsolePage: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     ConsoleChip(label: "All services", on: source.isEmpty) { source = "" }
-                    ForEach(["jukebox", "ytm", "spotify", "sc"], id: \.self) { s in
-                        ConsoleChip(label: ConsoleLog.sourceLabel(s), on: source == s, dot: Omp.playingColor(s)) { source = source == s ? "" : s }
+                    ForEach(["jukebox", "ytm", "spotify", "sc", "am", "ang"], id: \.self) { s in
+                        ConsoleChip(label: ConsoleLog.sourceLabel(s), on: source == s, dot: ConsolePage.dot(s)) { source = source == s ? "" : s }
                     }
                 }
             }
@@ -426,7 +442,7 @@ private struct ConsoleRow: View {
             HStack(alignment: .top, spacing: 7) {
                 Rectangle().fill(levelColor).frame(width: 3, height: entry.song.isEmpty ? 14 : 28).padding(.top, 1)
                 OmpText(ConsoleLog.clockOf(entry), size: 10.5, color: Omp.t3)
-                Rectangle().fill(Omp.playingColor(entry.source)).frame(width: 6, height: 6).padding(.top, 4)
+                Rectangle().fill(ConsolePage.dot(entry.source)).frame(width: 6, height: 6).padding(.top, 4)
                 VStack(alignment: .leading, spacing: 2) {
                     OmpText(entry.message, size: 11.5, color: textColor, maxLines: expanded ? 12 : 2)
                     if !entry.song.isEmpty { OmpText(entry.song, size: 10.5, color: Omp.t3) }
@@ -616,7 +632,7 @@ private struct SettingsChoice: View {
                 }))
             } label: {
                 HStack(spacing: 10) {
-                    OmpText(selected.1, size: 12, color: Omp.foreground)
+                    OmpText(selected.1, size: 12, color: Omp.foreground, maxLines: 2)
                     Icon(.chevronDown, size: 14, color: Omp.t3)
                 }
                 .padding(.leading, 12)

@@ -63,6 +63,9 @@ actor YouTubeMusic {
 
     var signedIn: Bool { !cookie().isEmpty }
 
+    /** Where the chosen channel (a brand account) is kept; "" is the account's own. */
+    static let channelKey = "ytmChannel"
+
     private static func cookieValue(_ cookies: String, _ name: String) -> String {
         for part in cookies.split(separator: ";") {
             let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
@@ -79,7 +82,11 @@ actor YouTubeMusic {
         var body = original
         let d = Calendar(identifier: .gregorian).dateComponents(in: TimeZone(identifier: "UTC")!, from: Date())
         let version = String(format: "1.%04d%02d%02d.01.00", d.year ?? 2026, d.month ?? 1, d.day ?? 1)
-        body["context"] = ["client": ["clientName": "WEB_REMIX", "clientVersion": version, "hl": "en"], "user": [:] as JSON]
+        let cookies = signed ? cookie() : ""
+        var user: JSON = [:]
+        let channel = UserDefaults.standard.string(forKey: Self.channelKey) ?? ""
+        if !cookies.isEmpty && !channel.isEmpty { user["onBehalfOfUser"] = channel }
+        body["context"] = ["client": ["clientName": "WEB_REMIX", "clientVersion": version, "hl": "en"], "user": user]
         var req = URLRequest(url: URL(string: "\(Self.origin)/youtubei/v1/\(endpoint)?alt=json&prettyPrint=false")!, timeoutInterval: 15)
         req.httpMethod = "POST"
         req.httpBody = JSONText.data(body)
@@ -88,25 +95,10 @@ actor YouTubeMusic {
         req.setValue(Self.origin, forHTTPHeaderField: "X-Origin")
         req.setValue(YouTubeDirect.ua, forHTTPHeaderField: "User-Agent")
         req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        let cookies = signed ? cookie() : ""
-        if !cookies.isEmpty {
-            let sid = Self.cookieValue(cookies, "__Secure-3PAPISID").ifEmpty(Self.cookieValue(cookies, "SAPISID"))
-            let ts = Int(Date().timeIntervalSince1970)
-            let hash = Insecure.SHA1.hash(data: Data("\(ts) \(sid) \(Self.origin)".utf8)).map { String(format: "%02x", $0) }.joined()
-            req.setValue(cookies, forHTTPHeaderField: "Cookie")
-            req.setValue("SAPISIDHASH \(ts)_\(hash)", forHTTPHeaderField: "Authorization")
-            req.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
-        }
+        if !cookies.isEmpty { Self.sign(&req, cookies) }
         let (data, resp) = try await http.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        // Every cookie the answer sets goes back into the phone's one store,
-        // so the session rotates in one place (round 2 H).
-        if !cookies.isEmpty, let answer = resp as? HTTPURLResponse, let url = answer.url {
-            var fields: [String: String] = [:]
-            for (k, v) in answer.allHeaderFields { if let k = k as? String, let v = v as? String { fields[k] = v } }
-            let fresh = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
-            if !fresh.isEmpty { await YtmDevice.shared.absorb(fresh) }
-        }
+        if !cookies.isEmpty { await keepCookies(resp) }
         let json = code == 200 ? JSONText.parse(data) as? JSON : nil
         // Turned away (401 / 403 / signed out): the store read again (the
         // keeper may have rotated it), and the call tried once more if the
@@ -118,6 +110,43 @@ actor YouTubeMusic {
             throw YouTubeDirect.Refused(reason: "YouTube Music answered \(code)")
         }
         return json
+    }
+
+    /** The session's headers on one request. */
+    private static func sign(_ req: inout URLRequest, _ cookies: String) {
+        let sid = cookieValue(cookies, "__Secure-3PAPISID").ifEmpty(cookieValue(cookies, "SAPISID"))
+        let ts = Int(Date().timeIntervalSince1970)
+        let hash = Insecure.SHA1.hash(data: Data("\(ts) \(sid) \(origin)".utf8)).map { String(format: "%02x", $0) }.joined()
+        req.setValue(cookies, forHTTPHeaderField: "Cookie")
+        req.setValue("SAPISIDHASH \(ts)_\(hash)", forHTTPHeaderField: "Authorization")
+        req.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+    }
+
+    /**
+     * Every cookie an answer sets goes back into the phone's one store, so the
+     * session rotates in one place (round 2 H).
+     */
+    private func keepCookies(_ resp: URLResponse) async {
+        guard let answer = resp as? HTTPURLResponse, let url = answer.url else { return }
+        var fields: [String: String] = [:]
+        for (k, v) in answer.allHeaderFields { if let k = k as? String, let v = v as? String { fields[k] = v } }
+        let fresh = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        if !fresh.isEmpty { await YtmDevice.shared.absorb(fresh) }
+    }
+
+    /** The channels behind this Google sign-in (the desktop's ytm.channels); empty when they can't be read. */
+    func channels() async -> [YtmChannel] {
+        let cookies = cookie()
+        guard !cookies.isEmpty, let url = URL(string: Self.origin + "/getAccountSwitcherEndpoint") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue(Self.origin, forHTTPHeaderField: "Origin")
+        req.setValue(Self.origin, forHTTPHeaderField: "X-Origin")
+        req.setValue(YouTubeDirect.ua, forHTTPHeaderField: "User-Agent")
+        Self.sign(&req, cookies)
+        guard let (data, resp) = try? await http.data(for: req) else { return [] }
+        await keepCookies(resp)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        return YtmChannel.list(data)
     }
 
     private static func text(_ v: JSON?) -> String {
@@ -165,12 +194,19 @@ actor YouTubeMusic {
 
     /** One row of a playlist page. */
     private static func playlistRow(_ item: JSON) -> Track? {
-        guard let r = item.obj("musicResponsiveListItemRenderer"),
-              let id = r.obj("playlistItemData")?.str("videoId"), !id.isEmpty else { return nil }
+        guard let r = item.obj("musicResponsiveListItemRenderer") else { return nil }
         let cols = (r["flexColumns"] as? [JSON]) ?? []
         func col(_ i: Int) -> [JSON] {
             (cols[safe: i]?.obj("musicResponsiveListItemFlexColumnRenderer")?.obj("text")?["runs"] as? [JSON]) ?? []
         }
+        // The id is looked for where the desktop looks, so a Sync keeps the songs it would.
+        var id = r.obj("playlistItemData")?.str("videoId") ?? ""
+        if id.isEmpty {
+            id = r.obj("overlay")?.obj("musicItemThumbnailOverlayRenderer")?.obj("content")?.obj("musicPlayButtonRenderer")?
+                .obj("playNavigationEndpoint")?.obj("watchEndpoint")?.str("videoId") ?? ""
+        }
+        if id.isEmpty { id = col(0).first?.obj("navigationEndpoint")?.obj("watchEndpoint")?.str("videoId") ?? "" }
+        if id.isEmpty { return nil }
         var byline = col(1)
         if let third = col(2).first, pageType(third) == "MUSIC_PAGE_TYPE_ALBUM" { byline += [["text": " \u{2022} "], third] }
         let fixed = ((r["fixedColumns"] as? [JSON])?.first?.obj("musicResponsiveListItemFixedColumnRenderer")?.obj("text"))
@@ -183,11 +219,35 @@ actor YouTubeMusic {
         // Public home shelves also use YouTube's generated RDCLAK mixes.
         // Those are queue lists, not browseable VL playlists.
         if id.hasPrefix("RDCLAK") { return try await mix(id, videoId: "", signed: false).tracks }
+        return try await shelfRows(id).compactMap(Self.playlistRow)
+    }
+
+    /**
+     * Every song of a playlist (up to 5000, as the desktop reads), for Sync.
+     * A later page that does not answer fails the whole read, so part of a
+     * list is never saved over all of it.
+     */
+    func wholePlaylist(_ id: String) async throws -> [Track] {
+        if id.hasPrefix("RDCLAK") { return try await playlist(id) }
+        var rows = try await shelfRows(id)
+        var out = rows.compactMap(Self.playlistRow)
+        var token = ListPages.youtubeToken(rows)
+        while !token.isEmpty && out.count < 5000 {
+            let more = try await call("browse", ["continuation": token], signed: true)
+            rows = ListPages.youtubeRows(more)
+            guard !rows.isEmpty else { throw YouTubeDirect.Refused(reason: "a page of the playlist came back empty") }
+            out += rows.compactMap(Self.playlistRow)
+            token = ListPages.youtubeToken(rows)
+        }
+        return out
+    }
+
+    /** The first page of a playlist, as its raw rows. */
+    private func shelfRows(_ id: String) async throws -> [JSON] {
         let v = try await call("browse", ["browseId": "VL" + id], signed: true)
         let two = v.obj("contents")?.obj("twoColumnBrowseResultsRenderer")?.obj("secondaryContents")?.obj("sectionListRenderer")?["contents"] as? [JSON]
         let one = (v.obj("contents")?.obj("singleColumnBrowseResultsRenderer")?["tabs"] as? [JSON])?.first?.obj("tabRenderer")?.obj("content")?.obj("sectionListRenderer")?["contents"] as? [JSON]
-        let shelf = (two ?? one)?.first?.obj("musicPlaylistShelfRenderer")?["contents"] as? [JSON] ?? []
-        return shelf.compactMap(Self.playlistRow)
+        return (two ?? one)?.first?.obj("musicPlaylistShelfRenderer")?["contents"] as? [JSON] ?? []
     }
 
     /** A song's radio: about 50 songs that follow it. Works signed out too. */

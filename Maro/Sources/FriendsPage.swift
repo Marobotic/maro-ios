@@ -100,7 +100,7 @@ struct FriendsPage: View {
     // -- friend requests and jam invites ----------------------------------------------
 
     @ViewBuilder private var waiting: some View {
-        if !together.incoming.isEmpty || !together.invites.isEmpty {
+        if !together.incoming.isEmpty || !together.invites.isEmpty || !together.outgoing.isEmpty {
             FriendsHead(label: "Waiting").row(top: 14)
             ForEach(together.invites) { inv in
                 let whose = inv.host.id.isEmpty || inv.host.id == inv.from.id ? "their jam" : "\(inv.host.name)'s jam"
@@ -114,6 +114,12 @@ struct FriendsPage: View {
                 PersonLine(name: p.name, sub: "Wants to be friends", person: p, onOpen: openProfile) {
                     MButton("Accept", kind: .primary, enabled: !together.isBusy("a:" + p.id)) { Task { await together.accept(p) } }
                     MButton("Decline", kind: .ghost) { Task { await together.decline(p) } }
+                }
+                .row()
+            }
+            ForEach(together.outgoing) { p in
+                PersonLine(name: p.name, sub: "Request sent", person: p, onOpen: openProfile) {
+                    MButton("Cancel", kind: .ghost, enabled: !together.isBusy("x:" + p.id)) { Task { await together.remove(p) } }
                 }
                 .row()
             }

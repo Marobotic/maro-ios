@@ -361,6 +361,8 @@ struct UiState: Equatable {
     var audioCopy = ""
     /** The bitrate, as the device making the sound measures it; nil shows nothing. */
     var audioRate: MeasuredRate?
+    /** The rate this phone is about to switch the playing song to (Spotify's, once it connects); 0 none. */
+    var gettingKbps = 0
     /** That device's measured kbps per second of the song, 0 where not measured (yet). */
     var audioTimeline: [Int] = []
     /** What the service or the server says the copy is: a label, for its own stats row only. */

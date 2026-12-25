@@ -175,7 +175,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     /** The last play that really started (onStarted), for the start watchdog. */
     private var startedTag = 0
     /** A Spotify song using its verified YouTube stand-in while the player connects. */
-    private var spotifyStandIn: (track: Track, tag: Int)?
+    private var spotifyStandIn: (track: Track, tag: Int)? {
+        didSet {
+            // shortcut: if Spotify never connects this stays until the next song.
+            let kbps = spotifyStandIn == nil ? 0 : 320
+            if state.gettingKbps != kbps { state.gettingKbps = kbps }
+        }
+    }
     private var spotifyHandoffAllowedTag = 0
     private var spotifyHandoffAttemptedTag = 0
     private var spotifyHandoffActiveTag = 0
@@ -4239,6 +4245,18 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         checkHealth(force: true)
     }
 
+    /** The YouTube channel this phone reads as: the account's own ("") or one of its brand accounts. */
+    func setYtmChannel(_ pageId: String) {
+        UserDefaults.standard.set(pageId, forKey: YouTubeMusic.channelKey)
+        ytmSessionChanged()
+        checkHealth(force: true, only: "ytm")
+        Task {
+            let name = await YouTubeMusic.shared.accountName()
+            YtmDevice.shared.setAccount(name)
+            showStatus("YouTube Music: " + name.ifEmpty("channel changed"), "ok")
+        }
+    }
+
     private func ytmSessionChanged() {
         state.services = currentServices()
         state.accountSources = accountSources()
@@ -5097,6 +5115,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     /** Pull to refresh on an open playlist: its songs read again now. */
     func refreshOpenPlaylist() async {
         guard let row = state.selectedPlaylist, row.source != "liked" else { return }
+        if row.source == "ytm" || row.source == "sc" {
+            // Its own task, so leaving the page does not cut a long read off.
+            let synced = await Task { await syncList(row) }.value
+            if synced { return }
+        }
         if await fetchSpotifyList(row) != nil { return }
         if await fetchWebList(row) != nil { return }
         if await fetchAccountList(row) != nil { return }
@@ -5105,6 +5128,44 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             state.playlistHasMore = true
             loadPlaylistPage(0)
         }
+    }
+
+    /**
+     * Sync for a YouTube Music or SoundCloud playlist, the desktop's
+     * playlist.sync: read whole with this phone's own sign-in and saved on the
+     * account. false when this phone is not signed in there.
+     */
+    private func syncList(_ row: LibraryRow) async -> Bool {
+        let service = Omp.sourceLabel(row.source)
+        let signedIn = row.source == "ytm"
+            ? YtmDevice.shared.signedIn
+            : !(ServiceSessions.shared.session(ServiceSessions.soundcloud)?.str("token") ?? "").isEmpty
+        guard signedIn else {
+            showStatus("Sign in to \(service) in Settings > Accounts to sync it", "info")
+            return false
+        }
+        let key = "\(row.source):\(row.id)"
+        guard listFetching.insert(key).inserted else { return true }
+        defer { listFetching.remove(key) }
+        showStatus("Syncing \(row.name)\u{2026}", "info")
+        do {
+            let read: [Track]
+            if row.source == "ytm" {
+                read = try await YouTubeMusic.shared.wholePlaylist(row.id)
+            } else {
+                read = try await SoundCloud.shared.playlist(row.id)
+            }
+            if read.isEmpty {
+                showStatus("That playlist came back empty. The saved copy is unchanged.", "error")
+            } else {
+                holdList(row, read.map(giveVideoId), savedAt: Date().timeIntervalSince1970, offer: true)
+                showStatus("Synced \(row.name): \(read.count) \(read.count == 1 ? "song" : "songs")", "ok")
+            }
+        } catch {
+            ConsoleLog.shared.log(service, "playlist \(row.name) could not be synced: \(error)")
+            showStatus("Couldn't reach the service. The saved copy is unchanged.", "error")
+        }
+        return true
     }
 
     private var listSyncRunning = false
@@ -5435,6 +5496,23 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     private func setDownload(_ key: String, _ job: DownloadJob) { state.downloads[key] = job }
 
+    /** The run of each playlist's download; one that is no longer here was stopped. */
+    private var downloadRuns: [String: UUID] = [:]
+
+    /** Stop (the desktop's x): the songs already saved stay, the rest are not fetched. */
+    func stopDownload(_ row: LibraryRow) {
+        let key = playlistKey(row)
+        guard state.downloads[key]?.running == true else { return }
+        downloadRuns[key] = nil
+        state.downloads[key] = nil
+        // The server's late answers for it are no longer waited for.
+        pending = pending.filter { entry in
+            if case .download(let of) = entry.value.purpose { return of != key }
+            return true
+        }
+        showStatus("Stopped downloading \(row.name)", "info")
+    }
+
     /**
      * Queue and copy every song of this playlist onto the phone, with progress
      * on the playlist row. Songs the droplet already has stream straight to
@@ -5446,16 +5524,19 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         let key = playlistKey(row)
         if state.downloads[key]?.running == true { return }
         setDownload(key, DownloadJob(running: true))
+        let run = UUID()
+        downloadRuns[key] = run
         Task {
             // The songs we hold for it (Liked: the liked list itself, never a
             // copy kept from an older build's first pages), else read in full.
             var tracks = heldTracks(row) ?? []
             if tracks.isEmpty { tracks = await fetchAccountList(row) ?? [] }
             if tracks.isEmpty { tracks = await fetchSpotifyList(row) ?? [] }
-            if tracks.isEmpty && row.source != "liked" {
+            if tracks.isEmpty && row.source != "liked" && downloadRuns[key] == run {
                 await ensurePlaylistFull(row)
                 if state.selectedPlaylist?.id == row.id { tracks = state.playlistTracks }
             }
+            if downloadRuns[key] != run { return }
             if tracks.isEmpty {
                 setDownload(key, DownloadJob(failed: 1))
                 showStatus("Could not load \(row.name) - is this phone online?", "error")
@@ -5464,7 +5545,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             // The count is the list's real songs, never a stored number.
             let total = tracks.count
             setDownload(key, DownloadJob(total: total, running: true))
-            await downloadTracks(key, total: total, tracks)
+            await downloadTracks(key, run: run, total: total, tracks)
         }
     }
 
@@ -5554,7 +5635,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
      * unavailable instead of failing again; only the missing ones are fetched.
      * With nothing missing it is done at once.
      */
-    private func downloadTracks(_ key: String, total: Int, _ tracks: [Track]) async {
+    private func downloadTracks(_ key: String, run: UUID, total: Int, _ tracks: [Track]) async {
         let already = tracks.filter(savedOnPhone)
         var unavailable = 0
         var missing: [Track] = []
@@ -5567,7 +5648,8 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             DownloadJob(total: total, done: done, failed: failed, running: running,
                         already: already.count, unavailable: unavailable, wanted: wanted)
         }
-        func bump() { setDownload(key, job(true)) }
+        func stopped() -> Bool { downloadRuns[key] != run }
+        func bump() { if !stopped() { setDownload(key, job(true)) } }
         func notAvailable(_ n: Int) -> String { n == 1 ? "1 isn't available any more" : "\(n) aren't available any more" }
         if missing.isEmpty {
             setDownload(key, job(false))
@@ -5583,14 +5665,14 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         var rows: [String: Int] = [:]
         for t in missing { rows[t.id] = Transfers.shared.open(t.title.ifBlank(t.id), sub: t.artist, queued: true) }
         var todo = missing[...]
-        while !todo.isEmpty {
+        while !todo.isEmpty && !stopped() {
             var asks: [JSON] = []
             var asked = 0
-            while let t = todo.first, asks.count < downloadBatch {
+            while !stopped(), asks.count < downloadBatch, let t = todo.first {
                 todo = todo.dropFirst()
                 let videoId = videoIdOf(t)
                 if !videoId.isEmpty && serverCached.contains(videoId) {
-                    if await saveLocalNow(t.with(videoId: videoId), videoId, transfer: rows[t.id]) { done += 1 } else { failed += 1 }
+                    if await saveLocalNow(t.with(videoId: videoId), videoId, transfer: rows.removeValue(forKey: t.id)) { done += 1 } else { failed += 1 }
                 } else {
                     let requestId = UUID().uuidString.lowercased()
                     let track = videoId.isEmpty ? t : t.with(videoId: videoId)
@@ -5600,12 +5682,12 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 }
                 bump()
             }
-            guard !asks.isEmpty else { continue }
+            guard !asks.isEmpty, !stopped() else { continue }
             if await client.postAction("cloud.prepare", ["tracks": asks]) {
                 var got = 0
                 let deadline = uptime() + 600
                 var lastResult = uptime()
-                while got < asked && uptime() < deadline && uptime() - lastResult < 30 {
+                while !stopped() && got < asked && uptime() < deadline && uptime() - lastResult < 30 {
                     if downloadInbox.isEmpty {
                         await sleep(seconds: 0.25)
                         continue
@@ -5633,12 +5715,18 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
                 markOnline(false)
                 failed += asked
             }
+            if stopped() { break }
             // Asked for and never answered.
             for a in asks {
                 let id = (a["track"] as? JSON)?.str("id") ?? ""
                 if let row = rows.removeValue(forKey: id) { Transfers.shared.fail(row, "no answer from the server") }
             }
             bump()
+        }
+        if stopped() {
+            // The songs still waiting leave the Transfers list.
+            for row in rows.values { Transfers.shared.drop(row) }
+            return
         }
         setDownload(key, job(false))
         var parts = ["\(already.count + done) saved"]

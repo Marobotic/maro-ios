@@ -163,11 +163,22 @@ private struct MiniPlayer: View {
 struct LiveBitrate: View {
     let state: UiState
     let separator: Bool
+    // A copy of this song being saved on this phone at a chosen quality.
+    @ObservedObject private var prep = SongPrep.shared
+    @ObservedObject private var transfers = Transfers.shared
 
     var body: some View {
         if let kbps = state.audioRate?.kbps {
-            OmpText((separator ? "  ·  " : "") + "\(kbps) kbps", size: 10, color: Omp.kbpsColor(kbps))
+            OmpText((separator ? "  ·  " : "") + line(kbps), size: 10, color: Omp.kbpsColor(kbps), maxLines: 2)
         }
+    }
+
+    private func line(_ kbps: Int) -> String {
+        // Both are about this phone's own playing, not a device it controls.
+        guard state.playbackMode == .standalonePhone else { return "\(kbps) kbps" }
+        let saving = state.track.flatMap { prep.saving[SongPrep.key($0)] }
+        let text = saving.map { $0.failed.isEmpty ? prep.savingText($0, transfers.list) : "\($0.kbps) not saved" } ?? ""
+        return SongQuality.bitrateLine(kbps, getting: state.gettingKbps, savingKbps: saving?.kbps ?? 0, saving: text)
     }
 }
 

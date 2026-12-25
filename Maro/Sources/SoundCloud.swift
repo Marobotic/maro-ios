@@ -179,20 +179,7 @@ actor SoundCloud {
         case "track":
             return [normalise(data)]
         case "playlist":
-            // A set lists only its first few tracks in full; the rest by id.
-            let items = (data["tracks"] as? [JSON]) ?? []
-            let missing = items.filter { $0["title"] == nil }.map { "\($0["id"] ?? "")" }
-            var full: [String: JSON] = [:]
-            for chunk in stride(from: 0, to: missing.count, by: 50) {
-                let ids = missing[chunk..<min(chunk + 50, missing.count)].joined(separator: ",")
-                if let got = try? await callList("/tracks", ["ids": ids]) {
-                    for t in got { full["\(t["id"] ?? "")"] = t }
-                }
-            }
-            return items.compactMap { t in
-                let id = "\(t["id"] ?? "")"
-                return t["title"] != nil ? normalise(t) : full[id].map(normalise)
-            }
+            return try await whole((data["tracks"] as? [JSON]) ?? [], partial: true)
         case "user":
             let tracks = try await call("/users/\(data["id"] ?? "")/tracks", ["limit": "50"])
             return ((tracks["collection"] as? [JSON]) ?? []).filter { $0.str("kind") == "track" }.map(normalise)
@@ -201,12 +188,54 @@ actor SoundCloud {
         }
     }
 
+    /**
+     * A set lists only its first few tracks in full; the rest are asked for by
+     * id. `partial` takes what answered; otherwise one failed ask fails it all.
+     */
+    private func whole(_ items: [JSON], partial: Bool) async throws -> [Track] {
+        let missing = items.filter { $0["title"] == nil }.map { "\($0["id"] ?? "")" }
+        var full: [String: JSON] = [:]
+        for chunk in stride(from: 0, to: missing.count, by: 50) {
+            let ids = missing[chunk..<min(chunk + 50, missing.count)].joined(separator: ",")
+            do {
+                for t in try await callList("/tracks", ["ids": ids]) { full["\(t["id"] ?? "")"] = t }
+            } catch {
+                if !partial { throw error }
+            }
+        }
+        return items.compactMap { t in
+            let id = "\(t["id"] ?? "")"
+            return t["title"] != nil ? normalise(t) : full[id].map(normalise)
+        }
+    }
+
+    /**
+     * Every song of one of the account's playlists, or its Likes ("__likes__"),
+     * for Sync. Throws rather than return part of the list.
+     */
+    func playlist(_ id: String) async throws -> [Track] {
+        guard id == "__likes__" else {
+            let data = try await call("/playlists/" + id, ["representation": "full"])
+            return try await whole((data["tracks"] as? [JSON]) ?? [], partial: false)
+        }
+        guard let who = await me(token: token) else { throw Unplayable(reason: "SoundCloud did not say who is signed in") }
+        var next: (path: String, params: [String: String])? = ("/users/\(who.str("id"))/track_likes", ["limit": "200"])
+        var items: [JSON] = []
+        while let ask = next, items.count < 5000 {
+            let page = try await call(ask.path, ask.params)
+            guard let got = page["collection"] as? [JSON] else { throw Unplayable(reason: "SoundCloud sent no list of likes") }
+            items += got
+            next = ListPages.soundcloudNext(page.str("next_href"))
+        }
+        return items.compactMap { $0.obj("track") }.map(normalise)
+    }
+
     private func callList(_ path: String, _ params: [String: String]) async throws -> [JSON] {
         var c = URLComponents(string: Self.api + path)!
         c.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
             + [URLQueryItem(name: "client_id", value: try await id(refresh: false))]
         let (data, code) = try await get(c.url!)
-        guard (200..<300).contains(code) else { return [] }
+        guard (200..<300).contains(code) else { throw Unplayable(reason: "SoundCloud answered \(code)") }
         return JSONText.parse(data) as? [JSON] ?? []
     }
 

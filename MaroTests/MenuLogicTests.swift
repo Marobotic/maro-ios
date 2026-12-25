@@ -23,6 +23,13 @@ final class MenuLogicTests: XCTestCase {
         XCTAssertEqual(SongQuality.savingText(256, queued: true, done: 0, total: 0), "256 waiting to save")
     }
 
+    func testBitrateLine() {
+        XCTAssertEqual(SongQuality.bitrateLine(129, getting: 0, savingKbps: 0, saving: ""), "129 kbps")
+        XCTAssertEqual(SongQuality.bitrateLine(129, getting: 320, savingKbps: 0, saving: ""), "129 kbps \u{B7} getting 320")
+        XCTAssertEqual(SongQuality.bitrateLine(129, getting: 320, savingKbps: 256, saving: "256 saving 42%"), "129 kbps \u{B7} 256 saving 42%")
+        XCTAssertEqual(SongQuality.bitrateLine(256, getting: 0, savingKbps: 256, saving: "256 saving 42%"), "256 kbps", "nothing higher is coming")
+    }
+
     func testPrepRows() {
         var f = PrepFacts()
         f.server = ["normal": ServerCopy(kbps: 129, bytes: 2_918_946)]

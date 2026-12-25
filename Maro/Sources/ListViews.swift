@@ -421,19 +421,23 @@ private struct PlaylistsView: View {
     }
 
     private func playlistMenu(_ row: LibraryRow) -> OmpDialog {
-        .menu(title: row.name, items: [
+        var items: [OmpDialog.Item] = [
             .init(icon: .playSmall, label: "Play") { vm.playPlaylist(row) },
             .init(icon: .download, label: "Save offline") { vm.savePlaylistOffline(row) },
             .init(icon: .download, label: "Download to this phone") { vm.downloadPlaylist(row) },
             .init(icon: .brush, label: "Download artwork") { vm.artFetch(row.art.ifBlank(row.id)) },
+        ]
+        // Only Jukebox's own playlists can be edited: not Liked, not a service's.
+        if row.source == "local" {
             // Rename and Delete open their own dialog instead of closing.
-            .init(icon: .edit, label: "Rename", closes: false) {
+            items.append(.init(icon: .edit, label: "Rename", closes: false) {
                 present(.name(title: "Rename playlist", placeholder: row.name, confirm: "Rename", initial: row.name) { vm.renamePlaylist(row.id, $0) })
-            },
-            .init(icon: .clear, label: "Delete", closes: false, tint: Omp.danger) {
+            })
+            items.append(.init(icon: .clear, label: "Delete", closes: false, tint: Omp.danger) {
                 present(.confirm(message: "Delete \(row.name)?", confirm: "Delete") { vm.deletePlaylist(row.id) })
-            },
-        ])
+            })
+        }
+        return .menu(title: row.name, items: items)
     }
 }
 
@@ -496,7 +500,7 @@ private struct LibraryRowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 OmpText(row.name.ifBlank("Playlist"), size: 13, color: Omp.foreground, bold: true)
                 if let job {
-                    OmpText(job.label, size: 11.5, color: Omp.soft)
+                    OmpText(job.label, size: 11.5, color: Omp.soft, maxLines: 2)
                 } else {
                     let count = state.countFor(row)
                     HStack(spacing: 6) {
@@ -520,6 +524,16 @@ private struct LibraryRowView: View {
                         .overlay(Rectangle().strokeBorder(Omp.edge, lineWidth: 1))
                 }
                 .buttonStyle(PressStyle())
+            }
+            if job?.running == true {
+                Button { vm.stopDownload(row) } label: {
+                    Icon(.close, size: 14, color: Omp.soft)
+                        .frame(width: 36, height: 36)
+                        .background(Omp.raise)
+                        .overlay(Rectangle().strokeBorder(Omp.edge, lineWidth: 1))
+                }
+                .buttonStyle(PressStyle())
+                .accessibilityLabel("Stop downloading " + row.name)
             }
         }
         .padding(.horizontal, 4)
@@ -668,7 +682,7 @@ private struct PlaylistDetail: View {
                     .padding(.bottom, 8)
                 }
                 .scrollIndicators(.hidden)
-                // Pull down: this playlist's songs read again now.
+                // Pull down: this playlist's songs read again now (YouTube Music and SoundCloud: Sync).
                 .refreshable { await vm.refreshOpenPlaylist() }
             }
         }

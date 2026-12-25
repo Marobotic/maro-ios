@@ -82,6 +82,8 @@ final class YtmDevice: NSObject, WKNavigationDelegate {
 
     /** A sign-in just finished in `store`: read it, back it up, and visit once. */
     func signedInNow() async {
+        // A new sign-in starts on its own channel: the old one may be another account's.
+        UserDefaults.standard.removeObject(forKey: YouTubeMusic.channelKey)
         await readCookies()
         Task { await visit() }
     }
@@ -113,6 +115,7 @@ final class YtmDevice: NSObject, WKNavigationDelegate {
     func signOut() async {
         await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
         Keychain.remove(Self.backupItem)
+        UserDefaults.standard.removeObject(forKey: YouTubeMusic.channelKey)
         YtmJar.shared.set("")
         account = ""
         freshAt = nil
