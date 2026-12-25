@@ -382,6 +382,7 @@ private struct PlaylistsView: View {
                     HStack(spacing: 4) {
                         ForEach(librarySorts, id: \.0) { option in
                             MButton(option.1, kind: sort == option.0 ? .normal : .ghost, height: 30) { sort = option.0 }
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
