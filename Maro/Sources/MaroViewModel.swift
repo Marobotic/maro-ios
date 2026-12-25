@@ -3352,8 +3352,7 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             pInfo("Ended; repeating it (repeat one)", cur)
             releaseGap()
             if phonePlayer?.onSpotify == true && phonePlayer?.hasMedia == true {
-                phone.seek(to: 0)
-                phone.play()
+                phone.replaySpotify()
             } else {
                 // Loaded afresh, never a seek back: a file that runs out before
                 // its stated length (2:39 of a 2:40 song) is let go by the queue

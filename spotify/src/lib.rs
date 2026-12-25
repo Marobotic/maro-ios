@@ -223,6 +223,11 @@ fn uri(u: &SpotifyUri) -> String {
     u.to_uri().unwrap_or_default()
 }
 
+/// Where a song last said to be at `at` ms, running on since `since` (None: paused), is now.
+fn position(at: u32, since: Option<std::time::Instant>) -> u32 {
+    at.saturating_add(since.map_or(0, |s| s.elapsed().as_millis() as u32))
+}
+
 /// Play, taking commands one JSON line at a time from `lines`, until it
 /// closes or a "quit" arrives. The desktop feeds it stdin; iOS, jb_send().
 pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver<String>) {
@@ -293,6 +298,11 @@ pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver
     // The last song loaded on the playing player, so a load that failed on a
     // worn-out connection can be tried again on a new one, once.
     let mut last_load: Option<(String, u32, bool)> = None;
+    // Whether the playing player holds that song (new players start empty), and
+    // where the song is: its last reported second, running on while `since`.
+    let mut loaded = false;
+    let mut at: u32 = 0;
+    let mut since: Option<std::time::Instant> = None;
     let mut retried: Option<String> = None;
     let mut connected_at = std::time::Instant::now();
     let lib: Library = Arc::new(tokio::sync::Mutex::new((session.clone(), 0)));
@@ -314,6 +324,9 @@ pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver
                     session = s;
                     slots = pool::open(&session, None, volume, generation, &tx);
                     active = 0;
+                    loaded = false;
+                    at = position(at, since);
+                    since = None;
                     connected_at = std::time::Instant::now();
                     // A library connection that died with the old one moves to the new.
                     if let Ok(mut l) = lib.try_lock() {
@@ -351,6 +364,9 @@ pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver
                             retried = None;
                         }
                         last_load = Some((want.clone(), pos, play));
+                        loaded = true;
+                        at = pos;
+                        since = None;
                         if let Some(i) = pool::staged(&slots, active, &want) {
                             // Staged: already loaded and paused at its start.
                             slots[active].player.stop();
@@ -378,10 +394,36 @@ pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver
                         slots[i].role = role;
                         slots[i].player.load(u, false, 0);
                     }
-                    "play" => slots[active].player.play(),
+                    // A dropped connection (a long pause) left new, empty players:
+                    // the song is loaded again at its second, else nothing sounds.
+                    "play" => match &last_load {
+                        Some((u, _, _)) if !loaded => {
+                            if let Ok(su) = SpotifyUri::from_uri(u) {
+                                slots[active].player.load(su, true, at);
+                                loaded = true;
+                            }
+                        }
+                        _ => slots[active].player.play(),
+                    },
                     "pause" => slots[active].player.pause(),
-                    "stop" => slots[active].player.stop(),
-                    "seek" => slots[active].player.seek(pos),
+                    "stop" => {
+                        last_load = None;
+                        since = None;
+                        slots[active].player.stop();
+                    }
+                    "seek" => {
+                        at = pos;
+                        since = since.map(|_| std::time::Instant::now());
+                        match &last_load {
+                            Some((u, _, _)) if !loaded => {
+                                if let Ok(su) = SpotifyUri::from_uri(u) {
+                                    slots[active].player.load(su, false, pos);
+                                    loaded = true;
+                                }
+                            }
+                            _ => slots[active].player.seek(pos),
+                        }
+                    }
                     "volume" => {
                         volume = (cmd["value"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) * u16::MAX as f64) as u16;
                         for s in &slots {
@@ -399,6 +441,9 @@ pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver
                         generation += 1;
                         slots = pool::open(&session, name, volume, generation, &tx);
                         active = 0;
+                        loaded = false;
+                        at = position(at, since);
+                        since = None;
                         emit(json!({"ev": "device"}));
                     }
                     "token" => match session.login5().auth_token().await {
@@ -441,6 +486,18 @@ pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver
                     }
                     continue;
                 }
+                match &ev {
+                    PlayerEvent::Playing { position_ms, .. } | PlayerEvent::PositionCorrection { position_ms, .. } => {
+                        at = *position_ms;
+                        since = Some(std::time::Instant::now());
+                    }
+                    PlayerEvent::Paused { position_ms, .. } => {
+                        at = *position_ms;
+                        since = None;
+                    }
+                    PlayerEvent::EndOfTrack { .. } | PlayerEvent::Stopped { .. } => since = None,
+                    _ => {}
+                }
                 match ev {
                     PlayerEvent::Loading { track_id, position_ms, .. } => emit(json!({"ev": "loading", "uri": uri(&track_id), "pos": position_ms})),
                     PlayerEvent::Playing { track_id, position_ms, .. } => emit(json!({"ev": "playing", "uri": uri(&track_id), "pos": position_ms})),
@@ -463,6 +520,8 @@ pub async fn serve(dir: PathBuf, mut lines: tokio::sync::mpsc::UnboundedReceiver
                             if renew!() {
                                 if let Ok(su) = SpotifyUri::from_uri(&u) {
                                     slots[active].player.load(su, play, pos);
+                                    loaded = true;
+                                    at = pos;
                                     continue;
                                 }
                             }

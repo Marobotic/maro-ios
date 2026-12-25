@@ -598,6 +598,17 @@ final class PhonePlayer {
         Spotify.shared.load(uri, play: spotifyPlaying || !started, ms: ms)
     }
 
+    /** The loaded Spotify song from its start again (repeat one). */
+    func replaySpotify() {
+        guard let uri = spotifyUri else { return }
+        // librespot takes neither a seek nor a play once a song has ended:
+        // it is loaded again, from what it already holds.
+        spotifyMs = 0
+        spotifyAt = uptime()
+        Self.activate()
+        Spotify.shared.load(uri, play: true, ms: 0)
+    }
+
     /** Whether a Spotify song is loaded on this player. */
     var onSpotify: Bool { spotifyUri != nil }
 
