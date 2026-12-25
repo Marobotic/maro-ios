@@ -31,17 +31,54 @@ struct LyricsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HStack(spacing: 12) {
-                OmpText(message.isEmpty && !lyrics.source.isEmpty
-                        ? (lyrics.synced ? "Synced lyrics" : "Lyrics") + " from " + lyrics.source : "",
-                        size: 10.5, color: Omp.t3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                MButton("Full screen", icon: .expand, iconSize: 12, kind: .ghost, enabled: state.track != nil) { openJam() }
+            VStack(alignment: .leading, spacing: 4) {
+                if message.isEmpty && !lyrics.source.isEmpty {
+                    OmpText(LyricsLogic.credit(lyrics), size: 10.5, color: Omp.t3, maxLines: 3)
+                        .padding(.leading, 14)
+                }
+                // One row where it fits, the timing above the buttons where not.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        timing(lyrics)
+                        Spacer(minLength: 8)
+                        buttons
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        timing(lyrics)
+                        HStack(spacing: 4) {
+                            Spacer(minLength: 0)
+                            buttons
+                        }
+                    }
+                }
             }
-            .padding(.leading, 20)
-            .padding(.trailing, 6)
+            .padding(.horizontal, 6)
             .padding(.top, 10)
             .padding(.bottom, 4)
+        }
+    }
+
+    /** Earlier and Later, for lyrics that follow the song. */
+    @ViewBuilder
+    private func timing(_ lyrics: SongLyrics) -> some View {
+        if state.track != nil && lyrics.synced && !lyrics.lines.isEmpty {
+            HStack(spacing: 4) {
+                MButton("Earlier", kind: .ghost, height: 44) { vm.shiftLyrics(-0.25) }
+                    .accessibilityLabel("Show lyrics a quarter second earlier")
+                OmpText(LyricsLogic.shiftLabel(lyrics.shift + vm.pendingShift), size: 12, color: Omp.t2)
+                    .frame(minWidth: 56)
+                MButton("Later", kind: .ghost, height: 44) { vm.shiftLyrics(0.25) }
+                    .accessibilityLabel("Show lyrics a quarter second later")
+            }
+        }
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 4) {
+            if let track = state.track {
+                MButton("Change lyrics", kind: .ghost, height: 44) { vm.openLyricsPage(track) }
+            }
+            MButton("Full screen", icon: .expand, iconSize: 12, kind: .ghost, enabled: state.track != nil, height: 44) { openJam() }
         }
     }
 }

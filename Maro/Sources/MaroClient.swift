@@ -254,39 +254,98 @@ final class MaroClient: @unchecked Sendable {
     }
 
     /**
-     * LRCLib straight from the phone: the fallback for when the desktop is not
-     * there to ask. Same exact-match-then-search the engine starts with.
+     * The user's own lyrics for a song, kept for their account only (`own`):
+     * never the copy every listener shares. Whether the server has them now.
      */
-    func lrclib(_ track: Track) async -> JSON? {
-        func get(_ url: String) async -> Any? {
-            var req = request(url)
-            req.setValue("maro.music (https://marobotic.dev)", forHTTPHeaderField: "User-Agent")
-            guard let data = await raw(req) else { return nil }
-            return JSONText.parse(data)
+    func putOwnLyrics(_ key: String, _ lyrics: SongLyrics) async -> Bool {
+        var body = lyrics.json
+        body["own"] = true
+        body["at"] = Int(Date().timeIntervalSince1970)
+        var req = request(Self.base + "/lyrics/" + Self.escape(key), method: "PUT")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = JSONText.data(body)
+        return await raw(req) != nil
+    }
+
+    /** Drop the user's own: back to automatic. */
+    func deleteOwnLyrics(_ key: String) async -> Bool {
+        await raw(request(Self.base + "/lyrics/" + Self.escape(key), method: "DELETE")) != nil
+    }
+
+    /**
+     * LRCLib straight from the phone: the fallback for when the desktop is not
+     * there to ask. The engine's own lookup: the full title first, then every
+     * upload of the song, keeping the version that is playing.
+     */
+    func lrclib(_ track: Track) async -> SongLyrics? {
+        let song = track.lyricSong
+        if let exact = await lrclibGet(song, title: song.title.trimmingCharacters(in: .whitespaces)),
+           exact.synced, LyricsLogic.rightVersion(exact, song),
+           LyricsLogic.versionGap(song, title: exact.title, artist: exact.artist) == 0 {
+            return exact
         }
-        let title = track.title.replacingOccurrences(
-            of: #"\s*[(\[][^)\]]*(feat|ft\.|remaster|live|version)[^)\]]*[)\]]"#,
-            with: "", options: [.regularExpression, .caseInsensitive]
-        ).trimmingCharacters(in: .whitespaces)
-        let artist = track.artist.split(whereSeparator: { $0 == "," || $0 == "&" }).first
-            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        let q = "artist_name=\(Self.escape(artist))&track_name=\(Self.escape(title))"
-        var hit: JSON?
-        if let exact = await get("https://lrclib.net/api/get?\(q)&duration=\(Int(track.duration))") as? JSON,
-           !exact.str("syncedLyrics").isEmpty || !exact.str("plainLyrics").isEmpty {
-            hit = exact
-        } else if let arr = await get("https://lrclib.net/api/search?\(q)") as? [Any] {
-            hit = arr.compactMap { $0 as? JSON }
-                .filter { track.duration <= 0 || abs($0.double("duration") - track.duration) <= 15 }
-                .sorted { ($0.str("syncedLyrics").isEmpty ? 1 : 0) < ($1.str("syncedLyrics").isEmpty ? 1 : 0) }
-                .first
+        let all = await lrclibAll(song) ?? []
+        return LyricsLogic.bestFirst(all.filter { LyricsLogic.rightVersion($0, song) }, song).first
+    }
+
+    /**
+     * The lyrics to choose from: what a search the user typed finds, or with
+     * nothing typed every upload of the song. nil when LRCLib could not be asked.
+     */
+    func lyricsVersions(_ track: Track, query: String) async -> [SongLyrics]? {
+        let song = track.lyricSong
+        let found: [SongLyrics]?
+        if query.isEmpty {
+            found = await lrclibAll(song)
+        } else {
+            found = await lrclibSearch("q=" + Self.escape(query))
         }
-        guard let hit else { return nil }
-        let synced = hit.str("syncedLyrics")
-        if !synced.isEmpty {
-            return SongLyrics.json(SongLyrics.parseLrc(synced), synced: true, source: "LRCLib")
-        }
-        return SongLyrics.json(SongLyrics.plain(hit.str("plainLyrics")), synced: false, source: "LRCLib")
+        return found.map { LyricsLogic.versions($0, song) }
+    }
+
+    private func lrclibJSON(_ path: String) async -> Any? {
+        var req = request("https://lrclib.net/api/" + path)
+        req.setValue("maro.music (https://marobotic.dev)", forHTTPHeaderField: "User-Agent")
+        guard let data = await raw(req) else { return nil }
+        return JSONText.parse(data)
+    }
+
+    private func lrclibGet(_ song: LyricSong, title: String) async -> SongLyrics? {
+        let path = "get?artist_name=\(Self.escape(LyricsLogic.firstArtist(song.artist)))&track_name=\(Self.escape(title))"
+            + "&album_name=\(Self.escape(song.album))&duration=\(Int(song.duration))"
+        guard let it = await lrclibJSON(path) as? JSON else { return nil }
+        return LyricsLogic.lrclibItem(it)
+    }
+
+    private func lrclibSearch(_ query: String) async -> [SongLyrics]? {
+        guard let arr = await lrclibJSON("search?" + query) as? [Any] else { return nil }
+        return arr.compactMap { $0 as? JSON }.compactMap { LyricsLogic.lrclibItem($0) }
+    }
+
+    /**
+     * Every LRCLib upload of the song. The title is asked for whole and without
+     * its brackets: "her (feat. ZVC)" is another song than "her", with other
+     * words. nil when nothing could be asked.
+     */
+    private func lrclibAll(_ song: LyricSong) async -> [SongLyrics]? {
+        let full = song.title.trimmingCharacters(in: .whitespaces)
+        let short = LyricsLogic.cleanTitle(song.title)
+        let artist = "&artist_name=" + Self.escape(LyricsLogic.firstArtist(song.artist))
+        async let exact = lrclibGet(song, title: short)
+        async let whole = lrclibSearch("track_name=" + Self.escape(full) + artist)
+        async let brief = lrclibShort(full == short ? nil : "track_name=" + Self.escape(short) + artist)
+        let got = await exact
+        let first = await whole
+        let second = await brief
+        let all = [got].compactMap { $0 } + (first ?? []) + (second ?? [])
+        if all.isEmpty && first == nil && second == nil { return nil }
+        return all.filter { LyricsLogic.sameName($0, song) }
+    }
+
+    /** The second search, only when the title has something to leave out. */
+    private func lrclibShort(_ query: String?) async -> [SongLyrics]? {
+        guard let query else { return nil }
+        return await lrclibSearch(query)
     }
 
     /** Which tracks the droplet can already stream, or nil when unreachable. */

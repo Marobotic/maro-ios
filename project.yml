@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "0.5.11"
-    CURRENT_PROJECT_VERSION: "61"
+    MARKETING_VERSION: "0.5.12"
+    CURRENT_PROJECT_VERSION: "62"
 targets:
   Maro:
     type: application
@@ -97,6 +97,8 @@ targets:
       - path: Maro/Sources/StreamLoader.swift
       # A stand-in copy of another length is another recording.
       - path: Maro/Sources/CopyLength.swift
+      # Which version of a song lyrics are for, LRC text and moving lines.
+      - path: Maro/Sources/LyricsLogic.swift
       - path: MaroTests
     settings:
       base:

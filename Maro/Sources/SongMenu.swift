@@ -71,6 +71,10 @@ private struct SongMenu {
                 })
             }
             if f.album { items.append(Item(icon: .disc, label: "Go to album") { vm.openAlbum(of: track) }) }
+            // The way in when no lyrics were found: the Lyrics tab is hidden then.
+            if vm.state.displayState().track?.sameAs(track) == true {
+                items.append(Item(icon: .edit, label: "Change lyrics") { vm.openLyricsPage(track) })
+            }
             switch place {
             case .queue(let i):
                 items.append(Item(icon: .close, label: "Remove from queue", tint: Omp.danger) { vm.removeQueueIndex(i) })

@@ -183,6 +183,8 @@ struct HomeScreen: View {
             .animation(.easeOut(duration: 0.2), value: state.statsOpen)
             // Profiles: full pages over everything (Back or Esc goes down one).
             .overlay { ProfileLayer(profiles: vm.profiles, vm: vm) }
+            // "Change lyrics": a full page, over a profile's songs too.
+            .overlay { LyricsPageLayer(vm: vm) }
         }
         .environment(\.presentDialog, { dialog = $0 })
         .environment(\.openJam, { withAnimation(.timingCurve(0.16, 1, 0.3, 1, duration: 0.5)) { jamOpen = true } })

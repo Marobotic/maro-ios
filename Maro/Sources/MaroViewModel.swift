@@ -75,6 +75,13 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
     private var lyricsOrder: [String] = []
     private var lyricsTask: Task<Void, Never>?
 
+    /** The song whose "Change lyrics" page is open; it stays on it when the next one starts. */
+    @Published var lyricsPage: Track?
+    /** Earlier / Later presses not saved yet, in seconds: shown at once, saved as one move. */
+    @Published private(set) var pendingShift: Double = 0
+    private var shiftTrack: Track?
+    private var shiftTask: Task<Void, Never>?
+
     private var phoneId = ""
     private var pump: Task<Void, Never>?
     private var pumpStop = false
@@ -1553,9 +1560,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         case "lyrics":
             // The desktop engine's answer to "lyrics.get".
             let id = p.str("trackId")
-            if let found = SongLyrics.from(id, p.obj("lyrics")) {
-                remember(found, id)
-                if lyrics.trackId == id { lyrics = found }
+            // Only for the song on screen, which it is judged against: an older
+            // engine's copy of another version is left for the phone's lookup.
+            if let song = state.displayState().track, song.id == id,
+               let found = SongLyrics.from(id, p.obj("lyrics")), !LyricsLogic.doubtful(found, song.lyricSong) {
+                lyricsFound(found, id, song.lyricsKey)
             }
             return
         case "control":
@@ -3967,6 +3976,11 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
         pump = nil
         likedSync?.cancel()
         likedSync = nil
+        // The next account must not see this one's own lyrics.
+        lyricsTask?.cancel()
+        lyricsMem = [:]
+        lyricsOrder = []
+        lyricsPage = nil
         var fresh = UiState()
         fresh.myDeviceId = state.myDeviceId
         fresh.deviceName = state.deviceName
@@ -5903,15 +5917,16 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
 
     // -- lyrics ---------------------------------------------------------------
 
-    private func remember(_ found: SongLyrics, _ id: String) {
-        if lyricsMem.updateValue(found, forKey: id) == nil { lyricsOrder.append(id) }
+    private func remember(_ found: SongLyrics, _ key: String) {
+        if lyricsMem.updateValue(found, forKey: key) == nil { lyricsOrder.append(key) }
         if lyricsOrder.count > 200 { lyricsMem.removeValue(forKey: lyricsOrder.removeFirst()) }
     }
 
     /**
      * Find the song's lyrics: memory, then the droplet (the desktop looks up
      * everything it plays, and the next song too), then the desktop engine
-     * with all its sources, then LRCLib directly if the desktop is away.
+     * with all its sources, then LRCLib directly if the desktop is away. A
+     * droplet copy that may be another version's is looked up again here.
      */
     private func loadLyrics(_ track: Track?) {
         lyricsTask?.cancel()
@@ -5920,29 +5935,146 @@ final class MaroViewModel: ObservableObject, PhonePlayerEvents {
             return
         }
         let id = track.id
-        if let hit = lyricsMem[id] {
+        let key = track.lyricsKey
+        if var hit = lyricsMem[key] {
+            hit.trackId = id
             lyrics = hit
             return
         }
         lyrics = SongLyrics(trackId: id, loading: true)
+        let song = track.lyricSong
         lyricsTask = Task {
-            if id.range(of: "^[A-Za-z0-9_-]{6,64}$", options: .regularExpression) != nil,
-               let found = SongLyrics.from(id, await client.lyrics(id)) {
-                return lyricsFound(found, id)
+            var stored: SongLyrics?
+            if LyricsLogic.validKey(key) {
+                stored = SongLyrics.from(id, await client.lyrics(key))
             }
             if Task.isCancelled { return }
-            if state.signedIn {
+            if let stored, !LyricsLogic.doubtful(stored, song) {
+                return lyricsFound(stored, id, key)
+            }
+            if stored == nil && state.signedIn {
                 send("lyrics.get", ["track": track.toJSON()])
                 await sleep(seconds: 6)
                 if Task.isCancelled || lyrics.trackId != id || !lyrics.loading { return }
             }
-            lyricsFound(SongLyrics.from(id, await client.lrclib(track)) ?? SongLyrics(trackId: id), id)
+            let found = await client.lrclib(track)
+            if Task.isCancelled { return }
+            if var found {
+                found.trackId = id
+                return lyricsFound(found, id, key)
+            }
+            // Nothing found: the doubted copy stays unless it runs past the end.
+            // It is not remembered, so the next play looks again.
+            if let stored, !LyricsLogic.runsPast(stored, song) {
+                lyrics = stored
+                return
+            }
+            lyricsFound(SongLyrics(trackId: id), id, key)
         }
     }
 
-    private func lyricsFound(_ found: SongLyrics, _ id: String) {
-        remember(found, id)
+    private func lyricsFound(_ found: SongLyrics, _ id: String, _ key: String) {
+        // A lookup that ends after the user chose their own never replaces it.
+        if !found.own && lyricsMem[key]?.own == true { return }
+        remember(found, key)
         if lyrics.trackId == id { lyrics = found }
+    }
+
+    // -- changing a song's lyrics ---------------------------------------------
+
+    func openLyricsPage(_ track: Track) {
+        lyricsPage = track
+    }
+
+    /** What is shown or remembered for `track`; empty when nothing is. */
+    func lyricsInUse(_ track: Track) -> SongLyrics {
+        if lyrics.trackId == track.id { return lyrics }
+        return lyricsMem[track.lyricsKey] ?? SongLyrics()
+    }
+
+    /**
+     * Keep the lyrics the user chose or wrote: on their account, then on
+     * screen. False when the server could not be reached: nothing changes.
+     */
+    func useLyrics(_ got: SongLyrics, for track: Track) async -> Bool {
+        let key = track.lyricsKey
+        var mine = got
+        mine.own = true
+        mine.loading = false
+        dropShift(key)
+        if LyricsLogic.validKey(key) {
+            guard await client.putOwnLyrics(key, mine) else { return false }
+        }
+        showOwn(mine, for: track)
+        return true
+    }
+
+    /** Back to automatic: the user's own are dropped and the song looked up again. */
+    func useAutomaticLyrics(for track: Track) async -> Bool {
+        let key = track.lyricsKey
+        dropShift(key)
+        if LyricsLogic.validKey(key) {
+            guard await client.deleteOwnLyrics(key) else { return false }
+        }
+        lyricsMem[key] = nil
+        lyricsOrder.removeAll { $0 == key }
+        if let shown = state.displayState().track, shown.lyricsKey == key { loadLyrics(shown) }
+        return true
+    }
+
+    private func showOwn(_ mine: SongLyrics, for track: Track) {
+        let key = track.lyricsKey
+        var kept = mine
+        kept.trackId = track.id
+        remember(kept, key)
+        if let shown = state.displayState().track, shown.lyricsKey == key {
+            lyricsTask?.cancel()
+            kept.trackId = shown.id
+            lyrics = kept
+        }
+    }
+
+    /** Earlier (negative) or Later: presses within 400 ms are one save. */
+    func shiftLyrics(_ by: Double) {
+        guard let track = state.displayState().track else { return }
+        if let held = shiftTrack, held.lyricsKey != track.lyricsKey { saveShift() }
+        shiftTrack = track
+        pendingShift += by
+        shiftTask?.cancel()
+        shiftTask = Task {
+            await sleep(seconds: 0.4)
+            if !Task.isCancelled { saveShift() }
+        }
+    }
+
+    /** The move shows at once; saving it to the account follows. */
+    private func saveShift() {
+        let by = pendingShift, held = shiftTrack
+        shiftTask?.cancel()
+        shiftTrack = nil
+        pendingShift = 0
+        guard by != 0, let track = held else { return }
+        let now = lyricsInUse(track)
+        guard now.synced else { return }
+        var shifted = LyricsLogic.shifted(now, by: by)
+        shifted.own = true
+        let moved = shifted
+        showOwn(moved, for: track)
+        let key = track.lyricsKey
+        guard LyricsLogic.validKey(key) else { return }
+        Task {
+            if !(await client.putOwnLyrics(key, moved)) {
+                showStatus("Your account could not be reached. The lyrics timing is kept only until Jukebox closes.", "error")
+            }
+        }
+    }
+
+    /** Presses not saved yet do not move lyrics chosen after them. */
+    private func dropShift(_ key: String) {
+        guard shiftTrack?.lyricsKey == key else { return }
+        shiftTask?.cancel()
+        shiftTrack = nil
+        pendingShift = 0
     }
 
     // -- remote control from the desktop -----------------------------------
